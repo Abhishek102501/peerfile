@@ -6,7 +6,7 @@ const WS=import.meta.env.VITE_WS_URL||'ws://localhost:8080/ws/signaling';
 export default function App(){
  const [peerId]=useState(()=>crypto.randomUUID().slice(0,8));
  const [room,setRoom]=useState(null); const [roomInput,setRoomInput]=useState('');
- const [progress,setProgress]=useState(0); const [log,setLog]=useState([]);
+ const [progress,setProgress]=useState(0); const [log,setLog]=useState([]); const [download,setDownload]=useState(null); const downloadUrlRef=useRef(null);
  const fileRef=useRef(null); const chunksRef=useRef(new Map()); const linkRef=useRef(null);
  const say=m=>setLog(l=>[m,...l].slice(0,30));
  async function share(e){ const file=e.target.files[0]; if(!file)return; fileRef.current=file;
@@ -38,14 +38,26 @@ export default function App(){
      if(idx<order.length) linkRef.current.request(order[idx]); else finish(manifest); }});
   await linkRef.current.connect(); }
  async function finish(manifest){ const parts=manifest.chunks.map(c=>chunksRef.current.get(c.index));
-  const blob=new Blob(parts,{type:manifest.mimeType});
+  const ext=(manifest.name.split('.').pop()||'').toLowerCase();
+  const mimeByExt={pdf:'application/pdf',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',mp4:'video/mp4',mp3:'audio/mpeg',txt:'text/plain',zip:'application/zip',doc:'application/msword',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xls:'application/vnd.ms-excel',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',ppt:'application/vnd.ms-powerpoint',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation'};
+  const type=(manifest.mimeType&&manifest.mimeType!=='application/octet-stream')?manifest.mimeType:(mimeByExt[ext]||'application/octet-stream');
+  const blob=new Blob(parts,{type});
   const hash=await sha256Hex(await blob.arrayBuffer());
-  say(hash===manifest.fileSha256?'✅ File verified SHA-256':'❌ File hash mismatch');
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=manifest.name;a.click(); }
+  if(hash!==manifest.fileSha256){say('❌ File hash mismatch — not saved');return;}
+  say('✅ File verified SHA-256 — tap Save / Open file below');
+  if(downloadUrlRef.current)URL.revokeObjectURL(downloadUrlRef.current);
+  const url=URL.createObjectURL(blob); downloadUrlRef.current=url; // keep alive until next file/page close
+  setDownload({url,name:manifest.name,type,size:blob.size});
+  try{const a=document.createElement('a');a.href=url;a.download=manifest.name;a.rel='noopener';document.body.appendChild(a);a.click();a.remove();}catch(e){/* manual button below */}
+ }
  return <main><h1>PeerFile</h1><p>P2P file distribution — bytes flow peer-to-peer over WebRTC, tracker only introduces peers. Your peer id: <code>{peerId}</code></p>
   <div className="card"><h2>Share a file</h2><input type="file" onChange={share}/>
   {room&&<p>Room code: <code>{room.roomId}</code></p>}</div>
   <div className="card"><h2>Receive</h2><input placeholder="ROOM CODE" value={roomInput} onChange={e=>setRoomInput(e.target.value)}/> <button onClick={join}>Join & download</button>
-  <progress value={progress} max="100"/><p>{progress}%</p></div>
+  <progress value={progress} max="100"/><p>{progress}%</p>
+  {download&&<div style={{marginTop:16,display:'flex',gap:12,flexWrap:'wrap'}}>
+    <a href={download.url} download={download.name} style={{background:'#22c55e',color:'#fff',padding:'16px 22px',borderRadius:12,fontWeight:700,fontSize:18,textDecoration:'none'}}>⬇ Save file</a>
+    <a href={download.url} target="_blank" rel="noopener noreferrer" style={{background:'#2563eb',color:'#fff',padding:'16px 22px',borderRadius:12,fontWeight:700,fontSize:18,textDecoration:'none'}}>Open {download.name}</a>
+    <p style={{width:'100%',opacity:.8}}>If auto-download was blocked, tap Save file. On iPhone, Open then Share → Save to Files.</p></div>}</div>
   <div className="card log">{log.join('\n')}</div></main>;
 }
