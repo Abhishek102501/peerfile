@@ -1,5 +1,20 @@
 server:
   port: ${PORT:8080}
+  error:
+    include-message: never
+    include-stacktrace: never
 spring:
   application:
     name: peerfile-tracker
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: false
+peerfile:
+  allowed-origins: ${PEERFILE_ALLOWED_ORIGINS:https://peerfile.vercel.app,http://localhost:5173,http://127.0.0.1:5173}
+  room-ttl-hours: ${PEERFILE_ROOM_TTL_HOURS:2}
+  max-peers-per-room: ${PEERFILE_MAX_PEERS:20}
+  rate-limit-per-minute: ${PEERFILE_RATE_LIMIT:30}
+logging:
+  level:
+    root: INFO
+    com.peerfile: INFO

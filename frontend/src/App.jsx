@@ -1,63 +1,234 @@
-import React,{useRef,useState} from 'react';
-import {buildManifest,Bitmap,rarestFirst,availabilityFromPeers,sha256Hex,saveResume,loadResume} from './lib/chunks.mjs';
-import {PeerLink} from './lib/peer.mjs';
-const API=import.meta.env.VITE_API_URL||'http://localhost:8080';
-const WS=import.meta.env.VITE_WS_URL||'ws://localhost:8080/ws/signaling';
-export default function App(){
- const [peerId]=useState(()=>crypto.randomUUID().slice(0,8));
- const [room,setRoom]=useState(null); const [roomInput,setRoomInput]=useState('');
- const [progress,setProgress]=useState(0); const [log,setLog]=useState([]); const [download,setDownload]=useState(null); const downloadUrlRef=useRef(null);
- const fileRef=useRef(null); const chunksRef=useRef(new Map()); const linkRef=useRef(null);
- const say=m=>setLog(l=>[m,...l].slice(0,30));
- async function share(e){ const file=e.target.files[0]; if(!file)return; fileRef.current=file;
-  say('Hashing '+file.name+' …'); const manifest=await buildManifest(file);
-  const r=await fetch(API+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({peerId,manifest})});
-  const room=await r.json(); setRoom(room); say('Room '+room.roomId+' — share this code. Waiting for peer…');
-  // seeder: answer chunk requests from whoever joins (poll for peer)
-  const poll=setInterval(async()=>{ const cur=await (await fetch(API+'/api/rooms/'+room.roomId)).json();
-   const other=cur.peers.find(p=>p.peerId!==peerId); if(!other)return; clearInterval(poll);
-   say('Peer '+other.peerId+' joined, connecting…');
-   linkRef.current=new PeerLink({roomId:room.roomId,peerId,remoteId:other.peerId,signalingUrl:WS,
-    onOpen:()=>say('DataChannel open — seeding'),
-    onChunk:async m=>{ if(m.type==='want'){ await linkRef.current.sendChunk(file,manifest,m.index); say('Sent chunk '+m.index); } }});
-  },2000); }
- async function join(){ const r=await fetch(API+'/api/rooms/'+roomInput.trim().toUpperCase()+'/join',
-   {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({peerId})});
-  const room=await r.json(); setRoom(room); const manifest=room.manifest;
-  const seed=room.peers.find(p=>p.peerId!==peerId); say('Joined '+room.roomId+': '+manifest.name);
-  const bitmap=loadResume(manifest.fileId,manifest.chunks.length);
-  const order=rarestFirst(bitmap.missing(),availabilityFromPeers(room.peers));
-  let idx=0;
-  linkRef.current=new PeerLink({roomId:room.roomId,peerId,remoteId:seed.peerId,signalingUrl:WS,
-   onOpen:()=>{say('Connected, requesting '+order.length+' chunks (rarest-first)'); if(order.length)linkRef.current.request(order[idx]);},
-   onChunk:async m=>{ if(m.type!=='chunk-data')return;
-     const hash=await sha256Hex(m.data);
-     if(hash!==manifest.chunks[m.index].sha256){say('Bad chunk '+m.index+', re-requesting');linkRef.current.request(m.index);return;}
-     chunksRef.current.set(m.index,m.data); bitmap.set(m.index); saveResume(manifest.fileId,bitmap);
-     setProgress(Math.round(bitmap.count()/manifest.chunks.length*100)); idx++;
-     if(idx<order.length) linkRef.current.request(order[idx]); else finish(manifest); }});
-  await linkRef.current.connect(); }
- async function finish(manifest){ const parts=manifest.chunks.map(c=>chunksRef.current.get(c.index));
-  const ext=(manifest.name.split('.').pop()||'').toLowerCase();
-  const mimeByExt={pdf:'application/pdf',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',mp4:'video/mp4',mp3:'audio/mpeg',txt:'text/plain',zip:'application/zip',doc:'application/msword',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xls:'application/vnd.ms-excel',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',ppt:'application/vnd.ms-powerpoint',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation'};
-  const type=(manifest.mimeType&&manifest.mimeType!=='application/octet-stream')?manifest.mimeType:(mimeByExt[ext]||'application/octet-stream');
-  const blob=new Blob(parts,{type});
-  const hash=await sha256Hex(await blob.arrayBuffer());
-  if(hash!==manifest.fileSha256){say('❌ File hash mismatch — not saved');return;}
-  say('✅ File verified SHA-256 — tap Save / Open file below');
-  if(downloadUrlRef.current)URL.revokeObjectURL(downloadUrlRef.current);
-  const url=URL.createObjectURL(blob); downloadUrlRef.current=url; // keep alive until next file/page close
-  setDownload({url,name:manifest.name,type,size:blob.size});
-  try{const a=document.createElement('a');a.href=url;a.download=manifest.name;a.rel='noopener';document.body.appendChild(a);a.click();a.remove();}catch(e){/* manual button below */}
- }
- return <main><h1>PeerFile</h1><p>P2P file distribution — bytes flow peer-to-peer over WebRTC, tracker only introduces peers. Your peer id: <code>{peerId}</code></p>
-  <div className="card"><h2>Share a file</h2><input type="file" onChange={share}/>
-  {room&&<p>Room code: <code>{room.roomId}</code></p>}</div>
-  <div className="card"><h2>Receive</h2><input placeholder="ROOM CODE" value={roomInput} onChange={e=>setRoomInput(e.target.value)}/> <button onClick={join}>Join & download</button>
-  <progress value={progress} max="100"/><p>{progress}%</p>
-  {download&&<div style={{marginTop:16,display:'flex',gap:12,flexWrap:'wrap'}}>
-    <a href={download.url} download={download.name} style={{background:'#22c55e',color:'#fff',padding:'16px 22px',borderRadius:12,fontWeight:700,fontSize:18,textDecoration:'none'}}>⬇ Save file</a>
-    <a href={download.url} target="_blank" rel="noopener noreferrer" style={{background:'#2563eb',color:'#fff',padding:'16px 22px',borderRadius:12,fontWeight:700,fontSize:18,textDecoration:'none'}}>Open {download.name}</a>
-    <p style={{width:'100%',opacity:.8}}>If auto-download was blocked, tap Save file. On iPhone, Open then Share → Save to Files.</p></div>}</div>
-  <div className="card log">{log.join('\n')}</div></main>;
+import React, { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import { buildManifest, Bitmap, rarestFirst, availabilityFromPeers, sha256Hex, saveResume, loadResume, validateRoom, formatBytes, ROOM_CODE_RE } from './lib/chunks.mjs';
+import { PeerLink } from './lib/peer.mjs';
+import { chunkStore } from './lib/storage.mjs';
+
+const API = (import.meta.env.VITE_API_URL || 'http://localhost:8080').replace(/\/$/, '');
+const WS = import.meta.env.VITE_WS_URL || 'ws://localhost:8080/ws/signaling';
+const WINDOW = 4; // parallel in-flight chunk requests
+
+async function api(path, opts) {
+  let r;
+  try { r = await fetch(API + path, { headers: { 'Content-Type': 'application/json' }, ...opts }); }
+  catch { throw new Error('Cannot reach tracker at ' + API + ' — backend may be asleep (free tier) or offline. Retry in ~30s.'); }
+  const body = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(body?.error || body?.message || ('Tracker error ' + r.status));
+  return body;
+}
+const mimeByExt = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', mp3: 'audio/mpeg', txt: 'text/plain', zip: 'application/zip', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
+
+export default function App() {
+  const [peerId] = useState(() => crypto.randomUUID().slice(0, 8));
+  const [shares, setShares] = useState([]); // {roomId,file,qr}
+  const [roomInput, setRoomInput] = useState(() => new URLSearchParams(location.search).get('room')?.toUpperCase() || '');
+  const [progress, setProgress] = useState(0);
+  const [log, setLog] = useState([]);
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState('idle');
+  const [speed, setSpeed] = useState(0);
+  const [download, setDownload] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [history, setHistory] = useState(() => { try { return JSON.parse(localStorage.getItem('peerfile:history') || '[]'); } catch { return []; } });
+  const linksRef = useRef(new Map()); // remoteId -> PeerLink
+  const pollRef = useRef(null);
+  const dlRef = useRef(null); // active download state
+  const urlRef = useRef(null);
+  const say = m => setLog(l => [m, ...l].slice(0, 40));
+  const fail = e => { setError(e.message || String(e)); say('⚠️ ' + (e.message || e)); };
+
+  useEffect(() => () => { clearInterval(pollRef.current); for (const l of linksRef.current.values()) l.close(); }, []);
+  function addHistory(entry) {
+    setHistory(h => { const next = [{ ...entry, at: new Date().toISOString() }, ...h].slice(0, 20); try { localStorage.setItem('peerfile:history', JSON.stringify(next)); } catch {} return next; });
+  }
+
+  async function shareFiles(files) {
+    setError('');
+    for (const file of files) {
+      try {
+        setBusy(true); say('Hashing ' + file.name + ' (' + formatBytes(file.size) + ')…');
+        const manifest = await buildManifest(file);
+        const room = await api('/api/rooms', { method: 'POST', body: JSON.stringify({ peerId, manifest }) });
+        const bad = validateRoom(room); if (bad) throw new Error(bad);
+        const link = location.origin + location.pathname + '?room=' + room.roomId;
+        const qr = await QRCode.toDataURL(link, { width: 160, margin: 1 }).catch(() => null);
+        setShares(s => [...s, { roomId: room.roomId, name: file.name, size: file.size, type: file.type, link, qr }]);
+        say('Room ' + room.roomId + ' for ' + file.name + ' — waiting for peers…');
+        addHistory({ kind: 'share', name: file.name, size: file.size, roomId: room.roomId });
+        seedPoll(room.roomId, file, manifest);
+      } catch (e) { fail(e); } finally { setBusy(false); }
+    }
+  }
+  function seedPoll(roomId, file, manifest) {
+    clearInterval(pollRef.current);
+    pollRef.current = setInterval(async () => {
+      try {
+        const cur = await api('/api/rooms/' + roomId);
+        if (validateRoom(cur)) return;
+        for (const other of cur.peers.filter(p => p.peerId !== peerId)) {
+          const key = roomId + ':' + other.peerId;
+          if (linksRef.current.has(key)) continue;
+          say('Peer ' + other.peerId + ' joined ' + roomId + ', connecting…');
+          const link = new PeerLink({ roomId, peerId, remoteId: other.peerId, signalingUrl: WS,
+            onState: s => setStatus(s), onError: e => say('⚠️ ' + e.message),
+            onOpen: () => say('Seeding ' + file.name + ' to ' + other.peerId),
+            onChunk: async m => { if (m.type === 'want' && Number.isInteger(m.index)) await link.sendChunk(file, manifest, m.index); } });
+          linksRef.current.set(key, link);
+        }
+      } catch { /* room may expire; keep polling quietly */ }
+    }, 2000);
+  }
+
+  async function join() {
+    const code = roomInput.trim().toUpperCase();
+    setError(''); setDownload(null); setProgress(0); setPaused(false);
+    if (!ROOM_CODE_RE.test(code)) { fail(new Error('Enter a valid room code (6–12 letters/digits).')); return; }
+    if (dlRef.current?.active) { fail(new Error('A download is already running — cancel it first.')); return; }
+    setBusy(true);
+    try {
+      const room = await api('/api/rooms/' + code + '/join', { method: 'POST', body: JSON.stringify({ peerId }) });
+      const bad = validateRoom(room); if (bad) throw new Error(bad);
+      const manifest = room.manifest;
+      const seeds = (room.peers || []).filter(p => p.peerId !== peerId);
+      if (!seeds.length) throw new Error('Room found, but the sender is no longer there. Ask them to re-share.');
+      say('Joined ' + room.roomId + ': ' + manifest.name + ' (' + formatBytes(manifest.size) + ', ' + manifest.chunks.length + ' chunks)');
+      if (manifest.chunks.length === 0) { await finish(manifest, new Map()); return; }
+      // Resume: bitmap + IndexedDB bytes must agree, else re-fetch missing bytes.
+      const bitmap = loadResume(manifest.fileId, manifest.chunks.length);
+      const have = new Map();
+      for (const i of Array.from({ length: manifest.chunks.length }, (_, i) => i).filter(i => bitmap.has(i))) {
+        const data = await chunkStore.get(manifest.fileId, i);
+        if (data) have.set(i, data); else bitmap.bits[i >> 3] &= ~(1 << (i & 7));
+      }
+      const dl = { active: true, manifest, bitmap, have, inflight: new Map(), retries: new Map(), paused: false, started: Date.now(), bytes: [...have.values()].reduce((a, d) => a + d.byteLength, 0), seeds };
+      dlRef.current = dl;
+      setProgress(Math.round(bitmap.count() / manifest.chunks.length * 100));
+      if (bitmap.complete()) { await finish(manifest, have); dl.active = false; return; }
+      for (const seed of seeds) connectSeed(room, seed, dl);
+      // Watchdog: re-request chunks stuck >20s (sender disconnect / lost request).
+      dl.watchdog = setInterval(() => {
+        if (!dl.active || dl.paused) return;
+        for (const [i, t] of dl.inflight) if (Date.now() - t > 20000) { dl.inflight.delete(i); }
+        pump(dl);
+      }, 5000);
+    } catch (e) { fail(e); if (dlRef.current) dlRef.current.active = false; }
+    finally { setBusy(false); }
+  }
+  function connectSeed(room, seed, dl) {
+    const key = room.roomId + ':' + seed.peerId;
+    linksRef.current.get(key)?.close();
+    const link = new PeerLink({ roomId: room.roomId, peerId, remoteId: seed.peerId, signalingUrl: WS,
+      onState: s => setStatus(s),
+      onError: e => { say('⚠️ ' + e.message); for (const i of [...dl.inflight.keys()]) dl.inflight.delete(i); },
+      onOpen: () => { say('Connected to ' + seed.peerId + ' — downloading (rarest-first)'); pump(dl); },
+      onChunk: m => onChunkData(dl, link, m) });
+    linksRef.current.set(key, link);
+    link.connect().catch(fail);
+  }
+  function pump(dl) {
+    if (!dl.active || dl.paused) return;
+    const open = [...linksRef.current.values()].filter(l => l.channel?.readyState === 'open');
+    if (!open.length) return;
+    const missing = dl.bitmap.missing().filter(i => !dl.inflight.has(i));
+    const order = rarestFirst(missing, availabilityFromPeers(dl.seeds));
+    let n = 0;
+    for (const i of order) {
+      if (dl.inflight.size >= WINDOW) break;
+      dl.inflight.set(i, Date.now());
+      open[n++ % open.length].request(i);
+    }
+  }
+  async function onChunkData(dl, link, m) {
+    if (!dl.active || m.type !== 'chunk-data') return;
+    const { manifest, bitmap } = dl;
+    if (!manifest.chunks[m.index] || bitmap.has(m.index)) { dl.inflight.delete(m.index); return; } // duplicate
+    const hash = await sha256Hex(m.data);
+    dl.inflight.delete(m.index);
+    if (hash !== manifest.chunks[m.index].sha256) {
+      const r = (dl.retries.get(m.index) || 0) + 1; dl.retries.set(m.index, r);
+      if (r > 5) { fail(new Error('Chunk ' + m.index + ' keeps failing verification.')); return; }
+      say('Bad chunk ' + m.index + ', re-requesting (' + r + ')'); pump(dl); return;
+    }
+    dl.have.set(m.index, m.data); bitmap.set(m.index); saveResume(manifest.fileId, bitmap);
+    chunkStore.put(manifest.fileId, m.index, m.data);
+    dl.bytes += m.data.byteLength;
+    const secs = Math.max(1, (Date.now() - dl.started) / 1000);
+    setSpeed(dl.bytes / secs);
+    setProgress(Math.round(bitmap.count() / manifest.chunks.length * 100));
+    api('/api/rooms/' + roomInput.trim().toUpperCase() + '/peers/' + peerId + '/have', { method: 'PUT', body: JSON.stringify([...dl.have.keys()]) }).catch(() => {});
+    if (bitmap.complete()) { dl.active = false; clearInterval(dl.watchdog); await finish(manifest, dl.have); }
+    else pump(dl);
+  }
+  async function finish(manifest, have) {
+    const parts = manifest.chunks.map(c => have.get(c.index));
+    if (parts.some(p => !p) && manifest.chunks.length) { fail(new Error('Missing chunk bytes — download incomplete.')); return; }
+    const ext = (manifest.name.split('.').pop() || '').toLowerCase();
+    const type = (manifest.mimeType && manifest.mimeType !== 'application/octet-stream') ? manifest.mimeType : (mimeByExt[ext] || 'application/octet-stream');
+    const blob = new Blob(parts, { type });
+    const hash = await sha256Hex(await blob.arrayBuffer());
+    if (hash !== manifest.fileSha256) { fail(new Error('File hash mismatch — not saved. Retry the download.')); return; }
+    say('✅ File verified SHA-256 — tap Save / Open below');
+    setProgress(100); setStatus('complete');
+    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    const url = URL.createObjectURL(blob); urlRef.current = url;
+    setDownload({ url, name: manifest.name, size: blob.size });
+    addHistory({ kind: 'receive', name: manifest.name, size: blob.size });
+    try { const a = document.createElement('a'); a.href = url; a.download = manifest.name; document.body.appendChild(a); a.click(); a.remove(); } catch {}
+  }
+  function pauseResume() {
+    const dl = dlRef.current; if (!dl) return;
+    dl.paused = !dl.paused; setPaused(dl.paused); say(dl.paused ? 'Paused' : 'Resumed'); if (!dl.paused) pump(dl);
+  }
+  function cancel() {
+    const dl = dlRef.current; if (dl) { dl.active = false; clearInterval(dl.watchdog); }
+    for (const l of linksRef.current.values()) l.close(); linksRef.current.clear();
+    setStatus('cancelled'); say('Cancelled. Partial chunks kept for resume.');
+  }
+  const eta = speed > 0 && dlRef.current ? Math.max(0, Math.round((dlRef.current.manifest.size - dlRef.current.bytes) / speed)) : null;
+
+  return <main>
+    <h1>PeerFile</h1>
+    <p>P2P file distribution — bytes flow peer-to-peer over WebRTC, tracker only introduces peers. Keep the sender tab open until transfer completes. Your peer id: <code>{peerId}</code> · Status: <strong aria-live="polite">{status}</strong></p>
+    {error && <div className="card error" role="alert">{error}</div>}
+    <section className="card" aria-label="Share a file">
+      <h2>Share a file</h2>
+      <div className="drop" tabIndex="0" role="button" aria-label="Drop files or press Enter to choose"
+        onClick={() => document.getElementById('file-input').click()}
+        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') document.getElementById('file-input').click(); }}
+        onDragOver={e => e.preventDefault()}
+        onDrop={e => { e.preventDefault(); shareFiles([...e.dataTransfer.files]); }}>
+        Drag &amp; drop files here, or click to choose (multiple allowed)
+      </div>
+      <input id="file-input" type="file" multiple hidden onChange={e => shareFiles([...e.target.files])} />
+      {shares.map(s => <div key={s.roomId} className="share">
+        <p><strong>{s.name}</strong> ({formatBytes(s.size)}{s.type ? ', ' + s.type : ''})<br />
+        Room code: <code>{s.roomId}</code>{' '}
+        <button onClick={() => navigator.clipboard?.writeText(s.roomId)}>Copy code</button>{' '}
+        <button onClick={() => navigator.clipboard?.writeText(s.link)}>Copy link</button></p>
+        {s.qr && <img src={s.qr} alt={'QR code for room ' + s.roomId} width="160" height="160" />}
+      </div>)}
+    </section>
+    <section className="card" aria-label="Receive a file">
+      <h2>Receive</h2>
+      <label>Room code <input placeholder="ROOM CODE" value={roomInput} onChange={e => setRoomInput(e.target.value.toUpperCase())}
+        onKeyDown={e => { if (e.key === 'Enter') join(); }} autoComplete="off" /></label>{' '}
+      <button onClick={join} disabled={busy}>Join &amp; download</button>{' '}
+      <button onClick={pauseResume}>{paused ? 'Resume' : 'Pause'}</button>{' '}
+      <button onClick={cancel}>Cancel</button>
+      <progress value={progress} max="100" aria-label="Download progress" />
+      <p>{progress}%{speed > 0 && progress < 100 ? ' · ' + formatBytes(speed) + '/s' + (eta !== null ? ' · ETA ' + eta + 's' : '') : ''}</p>
+      {download && <div className="dl">
+        <a className="save" href={download.url} download={download.name}>⬇ Save file</a>
+        <a className="open" href={download.url} target="_blank" rel="noopener noreferrer">Open {download.name}</a>
+        <p>If auto-download was blocked, tap Save file. On iPhone, Open then Share → Save to Files.</p>
+      </div>}
+    </section>
+    {history.length > 0 && <section className="card" aria-label="Transfer history">
+      <h2>History</h2>
+      <ul>{history.map((h, i) => <li key={i}>{h.kind === 'share' ? '📤' : '📥'} {h.name} ({formatBytes(h.size)}){h.roomId ? ' · ' + h.roomId : ''} · {new Date(h.at).toLocaleString()}</li>)}</ul>
+      <button onClick={() => { setHistory([]); try { localStorage.removeItem('peerfile:history'); } catch {} }}>Clear history</button>
+    </section>}
+    <div className="card log" aria-live="polite">{log.join('\n')}</div>
+  </main>;
 }

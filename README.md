@@ -1,24 +1,29 @@
 # PeerFile — P2P File Distribution System
 
-Mini-BitTorrent for the browser: a Java/Spring Boot tracker introduces peers, then file bytes flow **directly peer-to-peer** over WebRTC DataChannels in 256 KB chunks, each verified with SHA-256.
+Mini-BitTorrent for the browser: a Java/Spring Boot tracker introduces peers, then file bytes flow
+**directly peer-to-peer** over WebRTC DataChannels in 256 KB chunks (16 KiB wire frames), each
+verified with SHA-256. Live: https://peerfile.vercel.app/ · Audit: [AUDIT.md](AUDIT.md)
 
 ## Architecture
 ```
 Seeder browser ──(1) POST /api/rooms: manifest──▶ Spring Boot Tracker
-Leecher browser ─(2) POST /api/rooms/{id}/join─▶  (rooms, peer registry,
-        │                                            chunk manifests, health)
+Leecher browser ─(2) POST /api/rooms/{id}/join─▶  (rooms w/ TTL, peer registry,
+        │                                            chunk manifests, rate limiting)
         └──────(3) WebSocket /ws/signaling: offer/answer/ICE relay ──┘
-Seeder ◀═══════(4) WebRTC DataChannel: 256KB chunks, rarest-first ═══▶ Leecher
-                     per-chunk SHA-256 verify → bitmap resume → file SHA-256
+Seeder ◀═══════(4) WebRTC DataChannel: chunks, rarest-first, multi-peer ═══▶ Leecher
+              per-chunk SHA-256 → IndexedDB resume → whole-file SHA-256
 ```
-The tracker never sees file bytes — it stores only metadata (name, size, chunk hashes) and relays signaling.
+The tracker never sees file bytes — only metadata (name, size, chunk hashes) + signaling relay.
 
 ## Features
-- 256 KB chunking with per-chunk + whole-file SHA-256 verification (corrupt chunk → automatic re-request)
-- Rarest-first chunk scheduling (fewest holders first), unit-tested both sides
-- Resume: received-chunk bitmap persisted in localStorage; rejoining skips completed chunks
-- Backpressure-aware sending (pauses above 4 MB DataChannel buffer)
-- Room codes, peer registry with have-chunk announcements, health endpoint
+- 256 KB chunking, 16 KiB DataChannel framing, per-chunk + whole-file SHA-256 (corrupt → re-request)
+- Rarest-first scheduling across all connected seeders; seeder serves multiple leechers
+- Genuine resume: chunk bytes in IndexedDB + bitmap; refresh/rejoin skips completed chunks
+- Pause / resume / cancel, speed + ETA, connection status, watchdog re-request of stuck chunks
+- Drag-and-drop, multi-file sharing, QR code + shareable `?room=` link, copy code/link, history
+- Security: 10-char SecureRandom room codes, 2h room expiry, per-IP rate limiting, CORS/WS
+  origin allow-list, signaling identity checks, structured API errors, manifest validation
+- TURN-ready via env (STUN default); backpressure-aware sending
 
 ## Run
 ```bash
@@ -27,20 +32,30 @@ docker compose up --build        # tracker :8080, frontend :5173
 cd backend && mvn spring-boot:run
 cd frontend && npm install && npm run dev
 ```
-Open two browser windows: share a file in one, enter the room code in the other.
+Open two browser windows: share a file in one, enter the room code (or open the QR/link) in the other.
+
+## Environment variables
+See [.env.example](.env.example). Frontend: `VITE_API_URL`, `VITE_WS_URL`, optional
+`VITE_STUN_URL`, `VITE_TURN_URL`, `VITE_TURN_USERNAME`, `VITE_TURN_CREDENTIAL` (short-lived only).
+Backend: `PEERFILE_ALLOWED_ORIGINS`, `PEERFILE_ROOM_TTL_HOURS`, `PEERFILE_MAX_PEERS`, `PEERFILE_RATE_LIMIT`.
+Deploy: frontend on Vercel (root `frontend`), backend Docker on Render (root `backend`, health `/api/health`).
 
 ## Tests
 ```bash
-cd frontend && npm test          # chunking, rarest-first, bitmap resume, availability
-cd backend && mvn test           # room create/join, rarest-first, unknown room
+cd frontend && npm test   # 12 tests: chunking, scheduling, bitmap, validation, ICE config
+cd backend && mvn test    # rooms, expiry, validation, rarest-first (needs Java 21 + Maven)
 ```
 
 ## Resume bullets
-- Built PeerFile, a BitTorrent-style P2P file distribution system: Spring Boot tracker/signaling server (WebSocket rooms, peer registry, chunk-manifest API) with a React client transferring files peer-to-peer over WebRTC DataChannels.
-- Implemented 256 KB chunking with per-chunk and whole-file SHA-256 integrity verification, rarest-first scheduling, bitmap-based resumable downloads, and DataChannel backpressure handling; covered scheduling/chunking logic with unit tests.
+- Built PeerFile, a BitTorrent-style P2P file distribution system: Spring Boot tracker/signaling
+  server (WebSocket rooms with TTL + rate limiting, peer registry, validated chunk-manifest API)
+  with a React client transferring files peer-to-peer over WebRTC DataChannels.
+- Implemented 256 KB chunking with 16 KiB wire framing, per-chunk and whole-file SHA-256
+  verification, multi-peer rarest-first scheduling, IndexedDB-backed resumable downloads,
+  pause/resume/cancel, and DataChannel backpressure; audited and hardened signaling/CORS.
 
 ## Honest limitations
-- Single seeder connection per leecher in the UI today; multi-peer rarest-first logic is implemented/tested in the scheduler and tracker API, but parallel multi-source download in the client is the next step.
-- STUN only — peers behind strict NATs need a TURN server.
-- Tracker state is in-memory (rooms lost on restart); production would use Redis/Postgres + auth + rate limiting.
-- Resume bitmap persists, but chunk bytes are kept in memory — a page reload restarts byte transfer for missing chunks only if the seeder is still present.
+- Tracker state in-memory (rooms lost on restart; short-lived by design — Redis if scaling out).
+- Room code is the access capability (no accounts); codes expire in 2h.
+- Final file assembly in memory — very large files may strain mobile browsers (OPFS is next).
+- Strict NATs need a TURN server (env-ready, not bundled). Sender tab must stay open.
