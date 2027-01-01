@@ -11,6 +11,12 @@ import java.util.*; import java.util.concurrent.*;
 @Component public class SignalingHandler extends TextWebSocketHandler {
  private final ObjectMapper mapper = new ObjectMapper();
  private final Map<String,WebSocketSession> sessions = new ConcurrentHashMap<>();
+ // Messages for a peer whose socket has not registered yet (receiver offer
+ // races sender's first poll). Queued briefly instead of dropped, delivered
+ // on register. Without this the offer is lost forever and transfer sits 0%.
+ private record Queued(String payload, long expiresAt) {}
+ private final Map<String,Deque<Queued>> pending = new ConcurrentHashMap<>();
+ private static final long PENDING_TTL_MS = 60_000; private static final int PENDING_CAP = 100;
  private final RoomService rooms;
  private static final Set<String> TYPES = Set.of("register","offer","answer","ice");
  private static final int MAX_PAYLOAD = 64 * 1024;
@@ -28,8 +34,16 @@ import java.util.*; import java.util.concurrent.*;
   String from = n.path("from").asText(), to = n.path("to").asText();
   if (!TYPES.contains(type) || room.isBlank() || from.isBlank() || from.length() > 64) { error(s, "Invalid signaling message"); return; }
   if (!rooms.exists(room)) { error(s, "Room not found or expired"); return; }
+  if (!rooms.hasPeer(room, from)) { error(s, "Peer not in room — join the room first"); return; }
   if (type.equals("register")) {
-   sessions.put(room + ":" + from, s); s.getAttributes().put("key", room + ":" + from); return;
+   String key = room + ":" + from;
+   sessions.put(key, s); s.getAttributes().put("key", key);
+   Deque<Queued> q = pending.remove(key);
+   if (q != null) synchronized (s) {
+    long now = System.currentTimeMillis();
+    for (Queued m : q) if (m.expiresAt() > now && s.isOpen()) s.sendMessage(new TextMessage(m.payload()));
+   }
+   return;
   }
   // Sender must own the identity it claims.
   if (!Objects.equals(s.getAttributes().get("key"), room + ":" + from)) { error(s, "Not registered as this peer"); return; }
@@ -38,7 +52,11 @@ import java.util.*; import java.util.concurrent.*;
   if (target != null && target.isOpen()) {
    synchronized (target) { target.sendMessage(new TextMessage(msg.getPayload())); }
   } else {
-   s.sendMessage(new TextMessage("{\"type\":\"peer-offline\"}"));
+   Deque<Queued> q = pending.computeIfAbsent(room + ":" + to, k -> new ConcurrentLinkedDeque<>());
+   long now = System.currentTimeMillis();
+   q.removeIf(m -> m.expiresAt() <= now);
+   if (q.size() < PENDING_CAP) q.add(new Queued(msg.getPayload(), now + PENDING_TTL_MS));
+   s.sendMessage(new TextMessage("{\"type\":\"peer-offline\",\"from\":\"" + to + "\",\"to\":\"" + from + "\"}"));
   }
  }
  private void error(WebSocketSession s, String m) throws Exception {

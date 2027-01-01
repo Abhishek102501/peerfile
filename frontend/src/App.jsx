@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { buildManifest, Bitmap, rarestFirst, availabilityFromPeers, sha256Hex, saveResume, loadResume, validateRoom, formatBytes, ROOM_CODE_RE } from './lib/chunks.mjs';
-import { PeerLink } from './lib/peer.mjs';
+import { PeerLink, registerPresence } from './lib/peer.mjs';
 import { chunkStore } from './lib/storage.mjs';
 
 const API = (import.meta.env.VITE_API_URL || 'http://localhost:8080').replace(/\/$/, '');
@@ -32,13 +32,13 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [history, setHistory] = useState(() => { try { return JSON.parse(localStorage.getItem('peerfile:history') || '[]'); } catch { return []; } });
   const linksRef = useRef(new Map()); // remoteId -> PeerLink
-  const pollRef = useRef(null);
+  const pollRef = useRef(null); const presenceRef = useRef(new Map());
   const dlRef = useRef(null); // active download state
   const urlRef = useRef(null);
   const say = m => setLog(l => [m, ...l].slice(0, 40));
   const fail = e => { setError(e.message || String(e)); say('⚠️ ' + (e.message || e)); };
 
-  useEffect(() => () => { clearInterval(pollRef.current); for (const l of linksRef.current.values()) l.close(); }, []);
+  useEffect(() => () => { clearInterval(pollRef.current); for (const l of linksRef.current.values()) l.close(); for (const r of presenceRef.current.values()) r(); }, []);
   function addHistory(entry) {
     setHistory(h => { const next = [{ ...entry, at: new Date().toISOString() }, ...h].slice(0, 20); try { localStorage.setItem('peerfile:history', JSON.stringify(next)); } catch {} return next; });
   }
@@ -54,6 +54,11 @@ export default function App() {
         const link = location.origin + location.pathname + '?room=' + room.roomId;
         const qr = await QRCode.toDataURL(link, { width: 160, margin: 1 }).catch(() => null);
         setShares(s => [...s, { roomId: room.roomId, name: file.name, size: file.size, type: file.type, link, qr }]);
+        // Register on signaling NOW (not on first poll) and announce all chunks,
+        // so a receiver's offer never races an unregistered sender.
+        presenceRef.current.set(room.roomId, registerPresence({ roomId: room.roomId, peerId, signalingUrl: WS }));
+        api('/api/rooms/' + room.roomId + '/peers/' + peerId + '/have', { method: 'PUT',
+          body: JSON.stringify(manifest.chunks.map(c => c.index)) }).catch(() => {});
         say('Room ' + room.roomId + ' for ' + file.name + ' — waiting for peers…');
         addHistory({ kind: 'share', name: file.name, size: file.size, roomId: room.roomId });
         seedPoll(room.roomId, file, manifest);
@@ -90,8 +95,9 @@ export default function App() {
       const room = await api('/api/rooms/' + code + '/join', { method: 'POST', body: JSON.stringify({ peerId }) });
       const bad = validateRoom(room); if (bad) throw new Error(bad);
       const manifest = room.manifest;
-      const seeds = (room.peers || []).filter(p => p.peerId !== peerId);
-      if (!seeds.length) throw new Error('Room found, but the sender is no longer there. Ask them to re-share.');
+      const seeds = (room.peers || []).filter(p => p.peerId !== peerId && (p.haveChunks || []).length > 0);
+      if (manifest.chunks.length && !seeds.length)
+        throw new Error('Room found, but no sender is seeding (sender tab closed/refreshed?). Ask them to re-share and keep the tab open.');
       say('Joined ' + room.roomId + ': ' + manifest.name + ' (' + formatBytes(manifest.size) + ', ' + manifest.chunks.length + ' chunks)');
       if (manifest.chunks.length === 0) { await finish(manifest, new Map()); return; }
       // Resume: bitmap + IndexedDB bytes must agree, else re-fetch missing bytes.

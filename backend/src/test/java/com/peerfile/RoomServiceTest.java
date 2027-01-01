@@ -12,6 +12,12 @@ class RoomServiceTest {
   assertEquals(1, r.peers().size()); assertEquals(List.of(0,1), r.peers().get(0).haveChunks());
   Room j = s.join(r.roomId(), new JoinRoomRequest("leecher")); assertEquals(2, j.peers().size());
   Room j2 = s.join(r.roomId(), new JoinRoomRequest("leecher")); assertEquals(2, j2.peers().size()); } // duplicate join idempotent
+ @Test void seederRejoinPreservesHaveChunks() { var s = svc();
+  Room r = s.create(new CreateRoomRequest("seed", manifest()));
+  Room j = s.join(r.roomId(), new JoinRoomRequest("seed")); // sender re-join / own-room test
+  assertEquals(List.of(0,1), j.peers().stream().filter(p -> p.peerId().equals("seed"))
+    .findFirst().orElseThrow().haveChunks());
+  assertTrue(s.hasPeer(r.roomId(), "seed")); assertFalse(s.hasPeer(r.roomId(), "ghost")); }
  @Test void rarestFirstOrdersByAvailability() { assertEquals(List.of(2,1,0),
   RoomService.rarestFirst(List.of(0,1,2), Map.of(0,5,1,2,2,1))); }
  @Test void unknownRoomThrows() { assertThrows(NoSuchElementException.class, () -> svc().get("NOPE")); }

@@ -27,10 +27,12 @@ import java.util.*; import java.util.concurrent.*;
  public Room join(String id, JoinRoomRequest r) {
   Room room = get(id);
   synchronized (room) {
-   boolean existing = room.peers().stream().anyMatch(p -> p.peerId().equals(r.peerId()));
-   if (!existing && room.peers().size() >= maxPeers) throw new IllegalStateException("Room is full");
+   var existing = room.peers().stream().filter(p -> p.peerId().equals(r.peerId())).findFirst();
+   if (existing.isEmpty() && room.peers().size() >= maxPeers) throw new IllegalStateException("Room is full");
    room.peers().removeIf(p -> p.peerId().equals(r.peerId()));
-   room.peers().add(new Peer(r.peerId(), Instant.now(), List.of()));
+   // Re-join must NOT wipe a seeder's haveChunks (sender testing own room / reconnect).
+   room.peers().add(new Peer(r.peerId(), existing.map(Peer::joinedAt).orElse(Instant.now()),
+     existing.map(Peer::haveChunks).orElse(List.of())));
   }
   return room;
  }
@@ -40,6 +42,9 @@ import java.util.*; import java.util.concurrent.*;
   if (r == null || expired(r)) { if (r != null) rooms.remove(r.roomId()); throw new NoSuchElementException("Room not found or expired: " + id); }
   return r;
  }
+ public boolean hasPeer(String id, String peerId) {
+  try { return get(id).peers().stream().anyMatch(p -> p.peerId().equals(peerId)); }
+  catch (NoSuchElementException e) { return false; } }
  public boolean exists(String id) { try { get(id); return true; } catch (NoSuchElementException e) { return false; } }
  public void updateHave(String id, String peerId, List<Integer> have) {
   Room room = get(id);
