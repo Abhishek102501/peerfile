@@ -55,6 +55,8 @@ class SignalingHub {
     this.ws.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
       if (m.type === 'connected') return;
+      // Tracker no longer knows us (restart, or removed after a long outage).
+      if (m.type === 'error' && /^(Room not found|Peer not in room)/.test(m.message || '')) this.onLost?.();
       if (m.type === 'peer-offline' || m.type === 'error') {
         const h = m.from && this.handlers.get(m.from);
         if (h) h.handleSignal(m); else for (const x of this.handlers.values()) x.handleSignal(m);
@@ -62,7 +64,11 @@ class SignalingHub {
       }
       const h = m.from && this.handlers.get(m.from);
       if (h) h.handleSignal(m);
-      else if (m.from) { const q = this.pendingSignals.get(m.from) || []; q.push(m); this.pendingSignals.set(m.from, q); }
+      else if (m.from) {
+        const q = this.pendingSignals.get(m.from) || []; if (q.length < 50) q.push(m); this.pendingSignals.set(m.from, q);
+        // A peer we have no link to yet wants one: owner creates it, attach() replays the queue.
+        if (m.type === 'offer' || m.type === 'relay-want') this.onIncoming?.(m.from);
+      }
     };
     this.ws.onclose = () => {
       if (this.closed || this.ws !== ws) return;
@@ -75,6 +81,12 @@ class SignalingHub {
     this.ws.onerror = () => {};
   }
   register() { this.rawSend({ type: 'register', token: this.token }); }
+  /** Error replies trigger this; throttled or it would loop at network speed. */
+  recover() {
+    if (this.recoverTimer) return;
+    this.recoverTimer = setTimeout(() => { this.recoverTimer = null; }, 2000);
+    this.reregister();
+  }
   reregister() { if (this.ws?.readyState === 1) this.register(); else if (!this.closed && this.ws?.readyState !== 0) this.connectWs(); }
   rawSend(m) { if (this.ws?.readyState === 1) this.ws.send(JSON.stringify({ roomId: this.roomId, from: this.peerId, ...m })); }
   send(to, m) { const msg = { to, ...m }; if (this.ws?.readyState === 1) this.rawSend(msg); else this.queue.push(msg); }
@@ -82,8 +94,9 @@ class SignalingHub {
   get wsOpen() { return this.ws?.readyState === 1; }
   attach(remoteId, link) {
     this.handlers.set(remoteId, link);
-    for (const m of this.pendingSignals.get(remoteId) || []) link.handleSignal(m);
-    this.pendingSignals.delete(remoteId);
+    const queued = this.pendingSignals.get(remoteId) || []; this.pendingSignals.delete(remoteId);
+    // After the constructor returns, so callbacks can already use the link.
+    queueMicrotask(() => { for (const m of queued) link.handleSignal(m); });
   }
   detach(remoteId, link) {
     if (this.handlers.get(remoteId) === link) this.handlers.delete(remoteId);
@@ -92,7 +105,7 @@ class SignalingHub {
   acquire() { this.presence++; }
   release() { this.presence = Math.max(0, this.presence - 1); this.maybeClose(); }
   maybeClose() {
-    if (!this.handlers.size && !this.presence) { this.closed = true; clearTimeout(this.reconnectTimer); hubs.delete(this.key); try { this.ws?.close(); } catch {} }
+    if (!this.handlers.size && !this.presence) { this.closed = true; clearTimeout(this.reconnectTimer); clearTimeout(this.recoverTimer); hubs.delete(this.key); try { this.ws?.close(); } catch {} }
   }
 }
 function hubFor(url, roomId, peerId, token) {
@@ -101,19 +114,22 @@ function hubFor(url, roomId, peerId, token) {
   return hubs.get(key);
 }
 /** Register sender presence on signaling immediately at share time. */
-export function registerPresence({ roomId, peerId, token, signalingUrl }) {
+export function registerPresence({ roomId, peerId, token, signalingUrl, onIncoming, onLost }) {
   const existed = hubs.has(signalingUrl + '|' + roomId + '|' + peerId);
   const hub = hubFor(signalingUrl, roomId, peerId, token); hub.acquire();
+  hub.onIncoming = onIncoming; hub.onLost = onLost;
   if (existed) hub.reregister(); // room was recreated: tracker forgot us
-  return () => hub.release();
+  return Object.assign(() => hub.release(), { reregister: () => hub.reregister() });
 }
 
 export class PeerLink {
-  constructor({ roomId, peerId, token, remoteId, signalingUrl, iceServers, onChunk, onOpen, onState, onError, onNotice, onRelayMode, onDirect, connectTimeoutMs = 30000, relayTimeoutMs = RELAY_TIMEOUT_MS }) {
+  constructor({ roomId, peerId, token, remoteId, signalingUrl, iceServers, onChunk, onOpen, onState, onError, onNotice, onRelayMode, onDirect, onDead, canRelay, offlineGraceMs = 15000, connectTimeoutMs = 30000, relayTimeoutMs = RELAY_TIMEOUT_MS }) {
     this.roomId = roomId; this.peerId = peerId; this.remoteId = remoteId;
     this.onChunk = onChunk; this.onOpen = onOpen; this.onState = onState || (() => {});
     this.onError = onError || (() => {}); this.onNotice = onNotice || this.onError;
-    this.onRelayMode = onRelayMode || (() => {}); this.onDirect = onDirect || (() => {}); this.signalingUrl = signalingUrl;
+    this.onRelayMode = onRelayMode || (() => {}); this.onDirect = onDirect || (() => {});
+    this.onDead = onDead || (() => {}); this.canRelay = canRelay || (() => true); // relay is for the last resort
+    this.offlineGraceMs = offlineGraceMs; this.offlineSince = 0; this.lastRx = 0; this.signalingUrl = signalingUrl;
     this.closed = false;
     this.initiator = false; this.offerRetries = 0; this.offlineNotified = false;
     this.iceServers = iceServers || iceServersFromEnv(import.meta.env || {});
@@ -142,7 +158,12 @@ export class PeerLink {
       const s = pc.connectionState; this.onState(s);
       // Direct path dead (strict NAT, STUN-only): fall back to tracker relay
       // instead of failing the transfer. P2P remains primary when it works.
-      if ((s === 'failed' || s === 'closed') && !this.closed) this.enableRelay('peer connection ' + s);
+      if ((s === 'failed' || s === 'closed') && !this.closed) {
+        // The channel can keep claiming 'open' on a failed connection, which
+        // would block the fallback and hang the transfer.
+        const ch = this.channel; this.channel = null; try { ch?.close(); } catch {}
+        this.enableRelay('peer connection ' + s);
+      }
     };
     pc.oniceconnectionstatechange = () => { if (this.pc === pc) this.onState('ice:' + pc.iceConnectionState); };
     // Reproduced live: signaling OK, DataChannel never opens (cloud NAT).
@@ -151,7 +172,9 @@ export class PeerLink {
     this.timer = setTimeout(() => { if (!this.opened && !this.closed) this.enableRelay('no direct connection in ' + Math.round(this.timeoutMs / 1000) + 's'); }, this.timeoutMs);
   }
   async handleSignal(m) {
+    if (this.closed) return;
     let pc = this.pc;
+    if (m.type !== 'peer-offline' && m.type !== 'error') this.offlineSince = 0;
     try {
       if (m.type === 'offer') {
         const id = m.payload?.sdp;
@@ -159,7 +182,11 @@ export class PeerLink {
           if (this.lastAnswer) this.send({ type: 'answer', payload: this.lastAnswer });
           return;
         }
-        if (this.remoteOffer !== null) this.createPc(); // remote restarted
+        if (this.initiator) {
+          // Both sides offered at once: exactly one (lower id) keeps its offer.
+          if (!this.remoteSet && this.peerId < this.remoteId) return;
+          this.initiator = false; this.lastOffer = null; this.createPc();
+        } else if (this.remoteOffer !== null) this.createPc(); // remote restarted
         pc = this.pc; this.remoteOffer = id;
         await pc.setRemoteDescription(m.payload); if (this.pc !== pc) return;
         this.remoteSet = true; await this.flushIce();
@@ -172,12 +199,15 @@ export class PeerLink {
         if (this.remoteSet) await this.pc.addIceCandidate(m.payload).catch(() => {});
         else this.iceQueue.push(m.payload);
       } else if (m.type === 'relay-want' && Number.isInteger(m.index)) {
+        this.enableRelay('other peer has no direct connection', true);
         this.onChunk?.({ type: 'want', index: m.index, via: 'relay' });
       } else if (m.type === 'relay-chunk' && Number.isInteger(m.index) && typeof m.data === 'string') {
+        this.lastRx = Date.now();
         this.onChunk?.({ type: 'chunk-data', index: m.index, data: base64ToBytes(m.data), via: 'relay' });
       } else if (m.type === 'peer-offline') {
-        if (this.relay) { // relay target truly gone: fatal, caller clears running flag
-          if (!this.offlineNotified) { this.offlineNotified = true;
+        if (this.relay) { // gone longer than a reconnect takes: fatal
+          this.offlineSince ||= Date.now();
+          if (!this.offlineFatal && Date.now() - this.offlineSince >= this.offlineGraceMs) { this.offlineFatal = true;
             this.onError(new Error('Other peer offline — sender tab closed? Ask them to re-share, then retry.')); }
           return;
         }
@@ -187,12 +217,14 @@ export class PeerLink {
           this.retryTimer = setTimeout(() => { this.retryTimer = null; this.offerRetries++;
             if (!this.opened && !this.closed && this.lastOffer) this.send({ type: 'offer', payload: this.lastOffer }); }, 2000);
         }
+      } else if (m.type === 'error' && m.from && /^Recipient not in room/.test(m.message || '')) {
+        if (this.relay) this.onError(new Error('The other peer left the room. Ask the sender to open their tab, then retry.'));
       } else if (m.type === 'error') {
         // Tracker restart/deploy wipes in-memory rooms and registrations:
         // 'Room not found' / 'Invalid signaling message' (old backend during
         // rollout) must NOT kill the transfer. Re-register, notify, and let
         // the caller's watchdog re-join + re-request chunks.
-        this.hub.reregister();
+        this.hub.recover();
         if (!this.errorNotified) { this.errorNotified = true;
           this.onNotice(new Error((m.message || 'Signaling error') + ' — recovering automatically…')); }
         clearTimeout(this.errorTimer);
@@ -210,6 +242,7 @@ export class PeerLink {
     ch.onerror = () => { if (this.channel === ch && !this.closed && !this.opened) this.enableRelay('data channel error'); };
     ch.onmessage = e => {
       if (this.channel !== ch) return;
+      this.lastRx = Date.now();
       if (typeof e.data === 'string') { try { this.onChunk?.(JSON.parse(e.data)); } catch {} return; }
       if (e.data.byteLength < HEADER) return;
       const v = new DataView(e.data); const index = v.getUint32(0), offset = v.getUint32(4), total = v.getUint32(8);
@@ -230,8 +263,9 @@ export class PeerLink {
   isOpen() { return this.relay ? this.hub.wsOpen : this.channel?.readyState === 'open'; }
   /** Switch transport to tracker WebSocket relay. Idempotent; fires onOpen so
    * the caller's pump (rarest-first, same SHA verify) runs unchanged. */
-  enableRelay(reason) {
+  enableRelay(reason, asked = false) {
     if (this.closed || this.relay || this.channel?.readyState === 'open') return;
+    if (!asked && !this.canRelay()) { clearTimeout(this.timer); this.onDead(reason); return; }
     this.relay = true; this.opened = true; clearTimeout(this.timer);
     this.onState('relay'); this.onRelayMode(reason); this.onOpen?.();
   }
@@ -241,7 +275,11 @@ export class PeerLink {
   }
   async sendChunk(file, manifest, index) {
     const c = manifest.chunks[index]; if (!c) return;
-    const buf = new Uint8Array(await file.slice(index * manifest.chunkSize, index * manifest.chunkSize + c.size).arrayBuffer());
+    return this.sendBytes(index, new Uint8Array(await file.slice(index * manifest.chunkSize, index * manifest.chunkSize + c.size).arrayBuffer()));
+  }
+  /** Small control message, direct connection only. */
+  tell(m) { try { if (this.channel?.readyState === 'open') this.channel.send(JSON.stringify(m)); } catch {} }
+  async sendBytes(index, buf) {
     const ch = this.channel; // pin: a reset mid-chunk must not mix connections
     if (ch?.readyState !== 'open') {
       if (!this.relay) return;

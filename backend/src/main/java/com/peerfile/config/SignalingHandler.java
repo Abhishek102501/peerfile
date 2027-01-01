@@ -36,13 +36,21 @@ import java.util.*; import java.util.concurrent.*;
  private record RelayUse(long at, int bytes) {}
  private final Map<String,Deque<RelayUse>> relayUse = new ConcurrentHashMap<>();
  @Autowired public SignalingHandler(RoomService rooms) { this(rooms, 900, 96L * 1024 * 1024); }
- SignalingHandler(RoomService rooms, int maxRelayMsgsPerMin, long maxRelayBytesPerMin) {
+ // A closed socket may just be a network blip; only a peer that stays away is
+ // removed, so crashed/closed tabs stop counting towards the room limit.
+ private static final long AWAY_GRACE_MS = 45_000;
+ private final long awayGraceMs;
+ private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> {
+  Thread t = new Thread(r, "peer-reaper"); t.setDaemon(true); return t; });
+ SignalingHandler(RoomService rooms, int maxRelayMsgsPerMin, long maxRelayBytesPerMin) { this(rooms, maxRelayMsgsPerMin, maxRelayBytesPerMin, AWAY_GRACE_MS); }
+ SignalingHandler(RoomService rooms, int maxRelayMsgsPerMin, long maxRelayBytesPerMin, long awayGraceMs) {
+  this.awayGraceMs = awayGraceMs;
   this.rooms = rooms; this.maxRelayMsgsPerMin = maxRelayMsgsPerMin; this.maxRelayBytesPerMin = maxRelayBytesPerMin;
  }
 
  public void afterConnectionEstablished(WebSocketSession s) throws Exception {
   s.setTextMessageSizeLimit(MAX_PAYLOAD);
-  s.sendMessage(new TextMessage("{\"type\":\"connected\"}"));
+  send(s, "{\"type\":\"connected\"}");
  }
  protected void handleTextMessage(WebSocketSession s, TextMessage msg) throws Exception {
   if (msg.getPayloadLength() > MAX_PAYLOAD) { error(s, "Signaling message too large"); return; }
@@ -61,32 +69,32 @@ import java.util.*; import java.util.concurrent.*;
    Deque<Queued> q = pending.remove(key);
    if (q != null) synchronized (s) {
     long now = System.currentTimeMillis();
-    for (Queued m : q) if (m.expiresAt() > now && s.isOpen()) s.sendMessage(new TextMessage(m.payload()));
+    for (Queued m : q) if (m.expiresAt() > now) send(s, m.payload());
    }
    return;
   }
   // Sender must own the identity it claims.
   if (!Objects.equals(s.getAttributes().get("key"), room + ":" + from)) { error(s, "Not registered as this peer"); return; }
   if (to.isBlank() || to.equals(from)) { error(s, "Invalid recipient"); return; }
-  if (!rooms.hasPeer(room, to)) { error(s, "Recipient not in room"); return; }
+  if (!rooms.hasPeer(room, to)) { // "from" lets the client tell which of its links is dead
+   send(s, mapper.createObjectNode().put("type", "error").put("message", "Recipient not in room").put("from", to).toString()); return; }
   boolean relay = type.startsWith("relay-");
   if (!relay && msg.getPayloadLength() > MAX_SIGNALING_PAYLOAD) { error(s, "Signaling message too large"); return; }
   if (relay && !validRelay(s, room, n, type)) return;
   if (relay && !relayBudgetOk(room + ":" + from, msg.getPayloadLength())) {
    error(s, "Relay rate limit exceeded — slow down or retry shortly"); return; }
   WebSocketSession target = sessions.get(room + ":" + to);
-  if (target != null && target.isOpen()) {
-   synchronized (target) { target.sendMessage(new TextMessage(msg.getPayload())); }
-  } else if (relay) {
+  if (target != null && send(target, msg.getPayload())) return;
+  if (relay) {
    // Never queue relay chunks for an offline peer (size + staleness);
    // tell the sender immediately so it can fail/retry instead of hanging.
-   s.sendMessage(new TextMessage("{\"type\":\"peer-offline\",\"from\":\"" + to + "\",\"to\":\"" + from + "\"}"));
+   send(s, "{\"type\":\"peer-offline\",\"from\":\"" + to + "\",\"to\":\"" + from + "\"}");
   } else {
    Deque<Queued> q = pending.computeIfAbsent(room + ":" + to, k -> new ConcurrentLinkedDeque<>());
    long now = System.currentTimeMillis();
    q.removeIf(m -> m.expiresAt() <= now);
    if (q.size() < PENDING_CAP) q.add(new Queued(msg.getPayload(), now + PENDING_TTL_MS));
-   s.sendMessage(new TextMessage("{\"type\":\"peer-offline\",\"from\":\"" + to + "\",\"to\":\"" + from + "\"}"));
+   send(s, "{\"type\":\"peer-offline\",\"from\":\"" + to + "\",\"to\":\"" + from + "\"}");
   }
  }
  /** relay-want: index in range. relay-chunk: index in range and base64 data
@@ -116,11 +124,26 @@ import java.util.*; import java.util.concurrent.*;
    q.add(new RelayUse(now, bytes)); return true;
   }
  }
- private void error(WebSocketSession s, String m) throws Exception {
-  s.sendMessage(new TextMessage("{\"type\":\"error\",\"message\":\"" + m + "\"}"));
+ /** All sends go through here: a session allows one writer at a time, and a
+  * dead recipient must not throw into (and thereby close) the sender's session. */
+ private static boolean send(WebSocketSession s, String payload) {
+  synchronized (s) {
+   if (!s.isOpen()) return false;
+   try { s.sendMessage(new TextMessage(payload)); return true; }
+   catch (java.io.IOException | IllegalStateException e) { return false; }
+  }
+ }
+ private void error(WebSocketSession s, String m) {
+  send(s, "{\"type\":\"error\",\"message\":\"" + m + "\"}");
  }
  public void afterConnectionClosed(WebSocketSession s, CloseStatus c) {
   Object k = s.getAttributes().get("key");
-  if (k != null) { sessions.remove(k.toString(), s); relayUse.remove(k.toString()); } // only remove if still ours
+  if (k == null || !sessions.remove(k.toString(), s)) return; // only remove if still ours
+  String key = k.toString(); relayUse.remove(key); int at = key.indexOf(':');
+  java.time.Instant closed = java.time.Instant.now();
+  reaper.schedule(() -> {
+   if (sessions.containsKey(key)) return; // reconnected
+   pending.remove(key); rooms.leaveIfJoinedBefore(key.substring(0, at), key.substring(at + 1), closed);
+  }, awayGraceMs, TimeUnit.MILLISECONDS);
  }
 }

@@ -22,7 +22,7 @@ public class ApiController {
  public ApiController(RoomService r) { rooms = r; }
 
  @GetMapping("/health") Map<String,Object> health() {
-  return Map.of("status","ok","rooms",rooms.roomCount(),"service","peerfile-tracker","relay",true,"version","relay-3");
+  return Map.of("status","ok","rooms",rooms.roomCount(),"service","peerfile-tracker","relay",true,"version","relay-4");
  }
  @PostMapping("/rooms") ResponseEntity<?> create(@Valid @RequestBody CreateRoomRequest r, HttpServletRequest req) {
   if (!allow(req)) return tooMany();

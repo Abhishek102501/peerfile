@@ -113,4 +113,21 @@ class SignalingHandlerTest {
   handler.handleTextMessage(victim, new TextMessage(relay("register","victim","x",",\"token\":\"victim-secret-token\"")));
   verify(victim, never()).sendMessage(any());
  }
+ @Test void deadRecipientIsReportedOfflineAndDoesNotBreakSender() throws Exception {
+  var seed = registered("seed"); var leecher = registered("leecher");
+  doThrow(new java.io.IOException("gone")).when(seed).sendMessage(any());
+  handler.handleTextMessage(leecher, new TextMessage(relay("relay-want","leecher","seed",",\"index\":0")));
+  var cap = ArgumentCaptor.forClass(TextMessage.class);
+  verify(leecher).sendMessage(cap.capture());
+  assertTrue(cap.getValue().getPayload().contains("peer-offline"));
+ }
+ @Test void awayPeerIsRemovedAfterGraceButReconnectedOneStays() throws Exception {
+  handler = new SignalingHandler(rooms, 900, 1_000_000, 100);
+  var seed = registered("seed"); var leecher = registered("leecher");
+  handler.afterConnectionClosed(seed, null); handler.afterConnectionClosed(leecher, null);
+  registered("seed"); // back within the grace period
+  assertTrue(rooms.hasPeer(roomId, "leecher"));
+  Thread.sleep(400);
+  assertFalse(rooms.hasPeer(roomId, "leecher")); assertTrue(rooms.hasPeer(roomId, "seed"));
+ }
 }

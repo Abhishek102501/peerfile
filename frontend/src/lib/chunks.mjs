@@ -14,8 +14,10 @@ export async function buildManifest(file, chunkSize = CHUNK_SIZE) {
   const fileSha256 = await sha256Hex(await file.arrayBuffer());
   return { fileId: crypto.randomUUID(), name: file.name, size: file.size, mimeType: file.type || 'application/octet-stream', chunkSize, fileSha256, chunks, createdAt: new Date().toISOString() };
 }
-export function rarestFirst(missing, availability) {
-  return [...missing].sort((a, b) => ((availability.get(a) ?? 0) - (availability.get(b) ?? 0)) || a - b);
+/** rank: random per downloader. Without it everyone fetches the same chunks in
+ * the same order and receivers never have anything to offer each other. */
+export function rarestFirst(missing, availability, rank) {
+  return [...missing].sort((a, b) => ((availability.get(a) ?? 0) - (availability.get(b) ?? 0)) || (rank ? rank[a] - rank[b] : 0) || a - b);
 }
 export function availabilityFromPeers(peers) {
   const m = new Map();
@@ -36,10 +38,37 @@ export class Bitmap {
     return b;
   }
 }
-export function saveResume(fileId, bitmap) { try { localStorage.setItem('peerfile:' + fileId, bitmap.serialize()); } catch {} }
+/** Give every wanted chunk to the least busy link that has it.
+ * links: [{link, load, has(i)}]. Returns [[index, link]...]. */
+export function assignChunks(missing, links, window, rank) {
+  const avail = new Map();
+  for (const i of missing) { let n = 0; for (const l of links) if (l.has(i)) n++; if (n) avail.set(i, n); }
+  let slots = links.reduce((a, l) => a + Math.max(0, window - l.load), 0); const out = [];
+  for (const i of rarestFirst(avail.keys(), avail, rank)) {
+    if (slots <= 0) break;
+    let best = null; for (const l of links) if (l.load < window && l.has(i) && (!best || l.load < best.load)) best = l;
+    if (best) { best.load++; slots--; out.push([i, best.link]); }
+  }
+  return out;
+}
+const RESUME = 'peerfile:resume:'; const RESUME_TTL_MS = 24 * 3600 * 1000;
+export function saveResume(fileId, bitmap) { try { localStorage.setItem(RESUME + fileId, Date.now() + '|' + bitmap.serialize()); } catch {} }
 export function loadResume(fileId, n) {
-  try { const s = localStorage.getItem('peerfile:' + fileId); return s ? Bitmap.deserialize(s, n) : new Bitmap(n); }
+  try { const s = localStorage.getItem(RESUME + fileId); return s ? Bitmap.deserialize(s.slice(s.indexOf('|') + 1), n) : new Bitmap(n); }
   catch { return new Bitmap(n); }
+}
+export function clearResume(fileId) { try { localStorage.removeItem(RESUME + fileId); } catch {} }
+/** Drop abandoned resume entries; returns file ids whose chunks are still wanted. */
+export function expireResume(now = Date.now(), store = globalThis.localStorage) {
+  const keep = new Set();
+  try {
+    for (const k of Array.from({ length: store.length }, (_, i) => store.key(i))) {
+      if (!k?.startsWith('peerfile:') || k === 'peerfile:history') continue;
+      const at = k.startsWith(RESUME) ? parseInt(store.getItem(k), 10) : 0;
+      if (now - at < RESUME_TTL_MS) keep.add(k.slice(RESUME.length)); else store.removeItem(k);
+    }
+  } catch { return null; }
+  return keep;
 }
 /** Validate tracker responses before use — root cause of the old
  * "Cannot read properties of undefined (reading 'find')" crash was trusting

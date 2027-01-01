@@ -80,6 +80,11 @@ import java.util.*; import java.util.concurrent.*;
    var t = tokens.get(r.roomId()); if (t != null) t.remove(peerId);
   }
  }
+ /** Removes a peer whose socket is gone, unless it has joined again since. */
+ public void leaveIfJoinedBefore(String id, String peerId, Instant when) {
+  Room r = rooms.get(id.toUpperCase(Locale.ROOT));
+  if (r != null && r.peers().stream().anyMatch(p -> p.peerId().equals(peerId) && p.joinedAt().isBefore(when))) leave(id, peerId);
+ }
  public int roomCount() { purgeExpired(); return rooms.size(); }
  private boolean expired(Room r) { return Instant.now().isAfter(r.createdAt().plus(ttl)); }
  private void purgeExpired() { rooms.values().removeIf(r -> { if (!expired(r)) return false; tokens.remove(r.roomId()); return true; }); }

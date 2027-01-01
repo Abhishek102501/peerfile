@@ -20,5 +20,8 @@ async function tx(mode, fn) {
 export const chunkStore = {
   async put(fileId, index, data) { try { await tx('readwrite', s => s.put(data, fileId + ':' + index)); } catch {} },
   async get(fileId, index) { try { return await tx('readonly', s => s.get(fileId + ':' + index)); } catch { return undefined; } },
+  /** Delete chunks of every file not in keep (finished or abandoned downloads). */
+  async purge(keep) { try { await tx('readwrite', s => { const r = s.openKeyCursor(); r.onsuccess = () => { const c = r.result; if (!c) return;
+    const k = String(c.key); if (!keep.has(k.slice(0, k.lastIndexOf(':')))) s.delete(c.key); c.continue(); }; }); } catch {} },
   async clear(fileId, count) { try { await tx('readwrite', s => { for (let i = 0; i < count; i++) s.delete(fileId + ':' + i); }); } catch {} },
 };

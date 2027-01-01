@@ -17,8 +17,10 @@ Direct P2P is primary: normally the tracker sees only metadata + signaling. If t
 
 ## Features
 - 256 KB chunking, 16 KiB DataChannel framing, per-chunk + whole-file SHA-256 (corrupt → re-request)
-- Rarest-first scheduling across all connected seeders; seeder serves multiple leechers
-- Genuine resume: chunk bytes in IndexedDB + bitmap; refresh/rejoin skips completed chunks
+- Swarm transfers: receivers trade chunks with each other while downloading and keep sharing afterwards
+  (stop button, or close the tab); rarest-first with random tie-breaks, least-busy peer first
+- Genuine resume: chunk bytes in IndexedDB + bitmap; refresh/rejoin skips completed chunks; bytes are deleted
+  once the file is complete, or after 24h if abandoned
 - Pause / resume / cancel, speed + ETA, connection status, watchdog re-request of stuck chunks
 - Drag-and-drop, multi-file sharing, QR code + shareable `?room=` link, copy code/link, history
 - Security: 10-char SecureRandom room codes, 2h room expiry, per-IP rate limiting, CORS/WS
@@ -42,7 +44,7 @@ Deploy: frontend on Vercel (root `frontend`), backend Docker on Render (root `ba
 
 ## Tests
 ```bash
-cd frontend && npm test   # 12 tests: chunking, scheduling, bitmap, validation, ICE config
+cd frontend && npm test   # chunking, scheduling, resume, signaling, relay, link negotiation
 cd backend && mvn test    # rooms, expiry, validation, rarest-first (needs Java 21 + Maven)
 ```
 
@@ -58,4 +60,5 @@ cd backend && mvn test    # rooms, expiry, validation, rarest-first (needs Java 
 - Tracker state in-memory (rooms lost on restart; short-lived by design — Redis if scaling out).
 - Room code is the access capability (no accounts); codes expire in 2h.
 - Final file assembly in memory — very large files may strain mobile browsers (OPFS is next).
-- Strict NATs use the tracker relay fallback (slower, rate-limited ~96 MB/min/peer) unless a TURN server is configured via env. Sender tab must stay open.
+- Strict NATs use the tracker relay fallback (slower, rate-limited ~96 MB/min/peer) unless a TURN server is configured via env. Sender tab must stay open until at least one
+  receiver has the whole file.

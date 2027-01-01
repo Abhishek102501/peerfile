@@ -26,7 +26,7 @@ const mk = (roomId, remoteId, extra = {}) => new PeerLink({
   roomId, peerId: 'me', remoteId, signalingUrl: 'ws://t/ws', iceServers: [],
   onChunk: extra.onChunk || (() => {}), onOpen: extra.onOpen || (() => {}),
   onState() {}, onError: extra.onError || (() => {}), onNotice: extra.onNotice,
-  onRelayMode: extra.onRelayMode, relayTimeoutMs: extra.relayTimeoutMs,
+  onRelayMode: extra.onRelayMode, offlineGraceMs: extra.offlineGraceMs, canRelay: extra.canRelay, onDead: extra.onDead, relayTimeoutMs: extra.relayTimeoutMs,
   connectTimeoutMs: extra.connectTimeoutMs ?? 60000 });
 
 test('presence registers sender on signaling immediately at share time', async () => {
@@ -130,7 +130,7 @@ test('DataChannel opening in time prevents relay', async () => {
 test('peer-offline in relay mode is fatal (caller clears running flag)', async () => {
   FakeWS.instances = [];
   const errors = [];
-  const link = mk('ROOM8', 'seed', { relayTimeoutMs: 30, onError: e => errors.push(e.message) });
+  const link = mk('ROOM8', 'seed', { relayTimeoutMs: 30, offlineGraceMs: 0, onError: e => errors.push(e.message) });
   await link.connect(); await tick();
   await new Promise(r => setTimeout(r, 60));
   assert.equal(link.relay, true);
@@ -178,4 +178,52 @@ test('signaling reconnects past the old 5-try budget and re-registers with token
   await Promise.resolve();
   assert.equal(FakeWS.instances.at(-1).sent[0].token, 'secret');
   release();
+});
+
+test('offer from an unknown peer asks the owner for a link and is replayed', async () => {
+  FakeWS.instances = []; let link; const seen = [];
+  const release = registerPresence({ roomId: 'ROOM12', peerId: 'me', signalingUrl: 'ws://t/ws', onIncoming: id => { seen.push(id); link = mk('ROOM12', id); } });
+  await tick(); const ws = FakeWS.instances[0];
+  ws.deliver({ type: 'offer', from: 'new', to: 'me', payload: { type: 'offer', sdp: 'x' } }); await tick();
+  assert.deepEqual(seen, ['new']); assert.equal(ws.sent.filter(m => m.type === 'answer' && m.to === 'new').length, 1);
+  link.close(); release();
+});
+
+test('simultaneous offers: exactly one side yields', async () => {
+  for (const [remote, yields] of [['zed', false], ['abe', true]]) { // we are 'me'
+    FakeWS.instances = [];
+    const link = mk('ROOM13' + remote, remote); await link.connect(); await tick();
+    const ws = FakeWS.instances[0]; ws.deliver({ type: 'offer', from: remote, to: 'me', payload: { type: 'offer', sdp: 'theirs' } }); await tick();
+    assert.equal(ws.sent.some(m => m.type === 'answer'), yields, remote); link.close();
+  }
+});
+
+test('link that may not relay is reported dead instead', async () => {
+  let dead = 0; const link = mk('ROOM14', 'x', { relayTimeoutMs: 20, canRelay: () => false, onDead: () => dead++ });
+  await new Promise(r => setTimeout(r, 50)); assert.equal(dead, 1); assert.equal(link.relay, false); link.close();
+});
+
+test('error replies do not cause a register storm', async () => {
+  FakeWS.instances = []; let lost = 0;
+  const release = registerPresence({ roomId: 'ROOM15', peerId: 'me', signalingUrl: 'ws://t/ws', onLost: () => lost++ });
+  const link = mk('ROOM15', 'x'); await tick(); const ws = FakeWS.instances[0];
+  for (let i = 0; i < 20; i++) ws.deliver({ type: 'error', message: 'Peer not in room' });
+  assert.equal(ws.sent.filter(m => m.type === 'register').length, 2); assert.equal(lost, 20);
+  link.close(); release();
+});
+
+test('relay to a peer that left the room fails that link only', async () => {
+  FakeWS.instances = []; const errs = { gone: 0, other: 0 };
+  const a = mk('ROOM16', 'gone', { relayTimeoutMs: 20, onError: () => errs.gone++ }), b = mk('ROOM16', 'other', { relayTimeoutMs: 20, onError: () => errs.other++ });
+  await new Promise(r => setTimeout(r, 50));
+  FakeWS.instances[0].deliver({ type: 'error', message: 'Recipient not in room', from: 'gone' });
+  assert.deepEqual(errs, { gone: 1, other: 0 }); a.close(); b.close();
+});
+
+test('failed connection falls back even if its channel still claims to be open', async () => {
+  FakeWS.instances = []; let relayed = 0;
+  const link = mk('ROOM17', 'seed', { onRelayMode: () => relayed++ }); await link.connect(); await tick();
+  link.channel.readyState = 'open'; link.channel.onopen(); assert.equal(link.isOpen(), true);
+  link.pc.connectionState = 'failed'; link.pc.onconnectionstatechange();
+  assert.equal(relayed, 1); assert.equal(link.relay, true); link.close();
 });

@@ -32,3 +32,18 @@ test('only inert types may be opened on our origin', async () => {
   for (const t of ['text/html', 'TEXT/HTML; charset=utf-8', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', 'application/javascript', '', undefined]) assert.equal(openableType(t), null, String(t));
   assert.equal(openableType('Application/PDF'), 'application/pdf'); assert.equal(openableType('image/png'), 'image/png');
 });
+
+test('assignChunks: rarest first, only to holders, balanced, within window', async () => {
+  const { assignChunks } = await import('./chunks.mjs');
+  const mkl = (link, have, load = 0) => ({ link, load, has: i => have.includes(i) });
+  const out = assignChunks([0, 1, 2, 3, 9], [mkl('full', [0, 1, 2, 3]), mkl('part', [0, 1])], 2);
+  assert.deepEqual(out, [[2, 'full'], [3, 'full'], [0, 'part'], [1, 'part']]); // 9: nobody has it
+  assert.deepEqual(assignChunks([0], [mkl('busy', [0], 2)], 2), []);
+});
+test('expireResume removes old and legacy entries, keeps history and fresh ones', async () => {
+  const { expireResume } = await import('./chunks.mjs');
+  const m = new Map([['peerfile:history', '[]'], ['peerfile:legacy-id', 'AA=='], ['peerfile:resume:old', '1|AA=='], ['peerfile:resume:new', '99999999|AA=='], ['other', 'x']]);
+  const store = { get length() { return m.size; }, key: i => [...m.keys()][i], getItem: k => m.get(k), removeItem: k => m.delete(k) };
+  assert.deepEqual([...expireResume(100000000, store)], ['new']);
+  assert.deepEqual([...m.keys()], ['peerfile:history', 'peerfile:resume:new', 'other']);
+});
