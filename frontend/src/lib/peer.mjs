@@ -69,6 +69,7 @@ class SignalingHub {
     };
     this.ws.onerror = () => {};
   }
+  reregister() { if (this.ws?.readyState === 1) this.rawSend({ type: 'register' }); else if (!this.closed && this.ws?.readyState !== 0) this.connectWs(); }
   rawSend(m) { if (this.ws?.readyState === 1) this.ws.send(JSON.stringify({ roomId: this.roomId, from: this.peerId, ...m })); }
   send(to, m) { const msg = { to, ...m }; if (this.ws?.readyState === 1) this.rawSend(msg); else this.queue.push(msg); }
   get bufferedAmount() { return this.ws?.bufferedAmount || 0; }
@@ -153,7 +154,17 @@ export class PeerLink {
           this.retryTimer = setTimeout(() => { this.retryTimer = null; this.offerRetries++;
             if (!this.opened && !this.closed && this.lastOffer) this.send({ type: 'offer', payload: this.lastOffer }); }, 2000);
         }
-      } else if (m.type === 'error') this.onError(new Error(m.message || 'Signaling error'));
+      } else if (m.type === 'error') {
+        // Tracker restart/deploy wipes in-memory rooms and registrations:
+        // 'Room not found' / 'Invalid signaling message' (old backend during
+        // rollout) must NOT kill the transfer. Re-register, notify, and let
+        // the caller's watchdog re-join + re-request chunks.
+        this.hub.reregister();
+        if (!this.errorNotified) { this.errorNotified = true;
+          this.onNotice(new Error((m.message || 'Signaling error') + ' — recovering automatically…')); }
+        clearTimeout(this.errorTimer);
+        this.errorTimer = setTimeout(() => { this.errorNotified = false; }, 10000);
+      }
       if (m.type === 'offer' || m.type === 'answer') this.offlineNotified = false;
     } catch (err) { this.onError(err); }
   }

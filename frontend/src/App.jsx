@@ -84,7 +84,18 @@ export default function App() {
             onChunk: async m => { if (m.type === 'want' && Number.isInteger(m.index)) await link.sendChunk(file, manifest, m.index); } });
           linksRef.current.set(key, link);
         }
-      } catch { /* room may expire; keep polling quietly */ }
+      } catch (e) {
+        // Tracker restarted (deploy/free-tier sleep): in-memory room gone.
+        // Recreate it with the SAME code so receivers can re-join.
+        try {
+          const room = await api('/api/rooms', { method: 'POST', body: JSON.stringify({ peerId, manifest, roomId }) });
+          if (room.roomId === roomId) {
+            presenceRef.current.get(roomId)?.(); presenceRef.current.delete(roomId);
+            presenceRef.current.set(roomId, registerPresence({ roomId, peerId, signalingUrl: WS }));
+            say('Tracker restarted — room ' + roomId + ' recreated, still seeding ' + file.name);
+          }
+        } catch { /* keep polling quietly */ }
+      }
     }, 2000);
   }
 
@@ -116,9 +127,20 @@ export default function App() {
       if (bitmap.complete()) { await finish(manifest, have); dl.active = false; return; }
       for (const seed of seeds) connectSeed(room, seed, dl);
       // Watchdog: re-request chunks stuck >20s (sender disconnect / lost request).
-      dl.watchdog = setInterval(() => {
+      dl.watchdog = setInterval(async () => {
         if (!dl.active || dl.paused) return;
-        for (const [i, t] of dl.inflight) if (Date.now() - t > 20000) { dl.inflight.delete(i); }
+        let stale = false;
+        for (const [i, t] of dl.inflight) if (Date.now() - t > 8000) { dl.inflight.delete(i); stale = true; }
+        if (stale || !dl.inflight.size) {
+          // Recover from tracker restart: re-join room (sender recreates it
+          // with same code), refresh seeds, then re-request missing chunks.
+          try {
+            const cur = await api('/api/rooms/' + code + '/join', { method: 'POST', body: JSON.stringify({ peerId }) });
+            const seeds2 = (cur.peers || []).filter(p => p.peerId !== peerId && (p.haveChunks || []).length > 0);
+            if (seeds2.length) { dl.seeds = seeds2;
+              for (const seed of seeds2) if (!linksRef.current.has(cur.roomId + ':' + seed.peerId)) connectSeed(cur, seed, dl); }
+          } catch { /* sender may not have recreated yet; next tick retries */ }
+        }
         pump(dl);
       }, 5000);
     } catch (e) { fail(e); if (dlRef.current) dlRef.current.active = false; }

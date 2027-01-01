@@ -19,7 +19,12 @@ import java.util.*; import java.util.concurrent.*;
 
  public Room create(CreateRoomRequest r) {
   validateManifest(r.manifest()); purgeExpired();
-  String id; do { id = newCode(); } while (rooms.containsKey(id));
+  // Sender may request its previous code after a tracker restart wiped
+  // in-memory rooms; honor it only if valid and currently free.
+  String want = r.roomId() == null ? null : r.roomId().toUpperCase(Locale.ROOT);
+  String id;
+  if (want != null && want.matches("[A-Z0-9]{6,12}") && !rooms.containsKey(want)) id = want;
+  else do { id = newCode(); } while (rooms.containsKey(id));
   Room room = new Room(id, r.manifest(),
     new CopyOnWriteArrayList<>(List.of(new Peer(r.peerId(), Instant.now(), allChunks(r.manifest())))), Instant.now());
   rooms.put(id, room); return room;

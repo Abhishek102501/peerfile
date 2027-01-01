@@ -43,4 +43,10 @@ class RoomServiceTest {
   s.updateHave(r.roomId(), "leecher", List.of(0, 0, 99, -1));
   assertEquals(List.of(0), s.get(r.roomId()).peers().stream()
     .filter(p -> p.peerId().equals("leecher")).findFirst().orElseThrow().haveChunks()); }
+ @Test void recreateWithSameCodeAfterRestart() { var s = svc();
+  Room r = s.create(new CreateRoomRequest("seed", manifest(), "MYCODE1234"));
+  assertEquals("MYCODE1234", r.roomId());
+  // Taken code falls back to a fresh random code, never hijacks the room.
+  Room r2 = s.create(new CreateRoomRequest("other", manifest(), "MYCODE1234"));
+  assertNotEquals("MYCODE1234", r2.roomId()); }
 }

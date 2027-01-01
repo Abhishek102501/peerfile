@@ -138,3 +138,19 @@ test('peer-offline in relay mode is fatal (caller clears running flag)', async (
   assert.equal(errors.length, 1); assert.match(errors[0], /offline/);
   link.close();
 });
+
+test('signaling error (room lost on tracker restart) is non-fatal and re-registers', async () => {
+  FakeWS.instances = [];
+  const errors = [], notices = [];
+  const link = mk('ROOM9', 'seed', { relayTimeoutMs: 30, onError: e => errors.push(e.message), onNotice: e => notices.push(e.message) });
+  await link.connect(); await tick();
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(link.relay, true);
+  const ws = FakeWS.instances[0];
+  ws.deliver({ type: 'error', message: 'Room not found or expired' });
+  ws.deliver({ type: 'error', message: 'Invalid signaling message' });
+  assert.equal(errors.length, 0); // not fatal: watchdog re-join + re-request recovers
+  assert.equal(notices.length, 1); assert.match(notices[0], /recovering/);
+  assert.ok(ws.sent.some(m => m.type === 'register')); // re-registered
+  link.close();
+});
