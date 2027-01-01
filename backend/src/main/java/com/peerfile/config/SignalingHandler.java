@@ -2,6 +2,7 @@ package com.peerfile.config;
 import com.fasterxml.jackson.databind.*;
 import com.peerfile.service.RoomService;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 import java.util.*; import java.util.concurrent.*;
@@ -34,7 +35,7 @@ import java.util.*; import java.util.concurrent.*;
  private final int maxRelayMsgsPerMin; private final long maxRelayBytesPerMin;
  private record RelayUse(long at, int bytes) {}
  private final Map<String,Deque<RelayUse>> relayUse = new ConcurrentHashMap<>();
- public SignalingHandler(RoomService rooms) { this(rooms, 900, 96L * 1024 * 1024); }
+ @Autowired public SignalingHandler(RoomService rooms) { this(rooms, 900, 96L * 1024 * 1024); }
  SignalingHandler(RoomService rooms, int maxRelayMsgsPerMin, long maxRelayBytesPerMin) {
   this.rooms = rooms; this.maxRelayMsgsPerMin = maxRelayMsgsPerMin; this.maxRelayBytesPerMin = maxRelayBytesPerMin;
  }
