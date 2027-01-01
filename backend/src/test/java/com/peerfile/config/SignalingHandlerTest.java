@@ -1,4 +1,4 @@
-package com.peerfile;
+package com.peerfile.config;
 import com.peerfile.config.SignalingHandler;
 import com.peerfile.model.Models.*;
 import com.peerfile.service.RoomService;
