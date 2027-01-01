@@ -1,8 +1,8 @@
 package com.peerfile.config;
 import com.fasterxml.jackson.databind.*;
 import com.peerfile.service.RoomService;
-import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 import java.util.*; import java.util.concurrent.*;
@@ -54,6 +54,8 @@ import java.util.*; import java.util.concurrent.*;
   if (!rooms.exists(room)) { error(s, "Room not found or expired"); return; }
   if (!rooms.hasPeer(room, from)) { error(s, "Peer not in room — join the room first"); return; }
   if (type.equals("register")) {
+   // Peer ids are visible to the whole room, so the id alone proves nothing.
+   if (!rooms.authorized(room, from, n.path("token").asText(""))) { error(s, "Peer token rejected"); return; }
    String key = room + ":" + from;
    sessions.put(key, s); s.getAttributes().put("key", key);
    Deque<Queued> q = pending.remove(key);

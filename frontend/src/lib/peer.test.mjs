@@ -154,3 +154,28 @@ test('signaling error (room lost on tracker restart) is non-fatal and re-registe
   assert.ok(ws.sent.some(m => m.type === 'register')); // re-registered
   link.close();
 });
+
+test('a NEW offer (receiver cancelled and rejoined) gets a fresh connection', async () => {
+  FakeWS.instances = [];
+  const link = mk('ROOM10', 'leecher'); await tick();
+  const ws = FakeWS.instances[0]; const offer = sdp => ({ type: 'offer', from: 'leecher', to: 'me', payload: { type: 'offer', sdp } });
+  ws.deliver(offer('first')); await tick(); const pc1 = link.pc;
+  link.enableRelay('old connection closed');
+  ws.deliver(offer('second')); await tick();
+  assert.notEqual(link.pc, pc1, 'old RTCPeerConnection must not answer a new offer');
+  assert.equal(link.relay, false, 'P2P is retried');
+  assert.equal(ws.sent.filter(m => m.type === 'answer').length, 2);
+  link.close();
+});
+
+test('signaling reconnects past the old 5-try budget and re-registers with token', async t => {
+  FakeWS.instances = [];
+  const release = registerPresence({ roomId: 'ROOM11', peerId: 'me', token: 'secret', signalingUrl: 'ws://t/ws' });
+  await Promise.resolve();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let i = 0; i < 9; i++) { FakeWS.instances.at(-1).close(); t.mock.timers.tick(8000); }
+  assert.equal(FakeWS.instances.length, 10);
+  await Promise.resolve();
+  assert.equal(FakeWS.instances.at(-1).sent[0].token, 'secret');
+  release();
+});

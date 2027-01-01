@@ -40,7 +40,8 @@ class RoomServiceTest {
  @Test void updateHaveFiltersInvalidIndexes() { var s = svc();
   Room r = s.create(new CreateRoomRequest("seed", manifest()));
   s.join(r.roomId(), new JoinRoomRequest("leecher"));
-  s.updateHave(r.roomId(), "leecher", List.of(0, 0, 99, -1));
+  s.updateHave(r.roomId(), "leecher", List.of(0, 99)); // longer than the manifest is rejected outright
+  assertThrows(IllegalArgumentException.class, () -> s.updateHave(r.roomId(), "leecher", List.of(0, 0, 99, -1)));
   assertEquals(List.of(0), s.get(r.roomId()).peers().stream()
     .filter(p -> p.peerId().equals("leecher")).findFirst().orElseThrow().haveChunks()); }
  @Test void recreateWithSameCodeAfterRestart() { var s = svc();
@@ -49,4 +50,12 @@ class RoomServiceTest {
   // Taken code falls back to a fresh random code, never hijacks the room.
   Room r2 = s.create(new CreateRoomRequest("other", manifest(), "MYCODE1234"));
   assertNotEquals("MYCODE1234", r2.roomId()); }
+ @Test void onlyTokenHolderOwnsPeer() { var s = svc();
+  Room r = s.create(new CreateRoomRequest("seed", manifest(), null, "sender-secret-token"));
+  assertTrue(s.authorized(r.roomId(), "seed", "sender-secret-token"));
+  assertFalse(s.authorized(r.roomId(), "seed", "guess")); assertFalse(s.authorized(r.roomId(), "seed", null));
+  assertFalse(s.authorized(r.roomId(), "ghost", null)); assertFalse(s.authorized("NOPE", "seed", null));
+  assertThrows(SecurityException.class, () -> s.join(r.roomId(), new JoinRoomRequest("seed", "attacker-token-123")));
+  s.join(r.roomId(), new JoinRoomRequest("seed", "sender-secret-token"));
+  s.leave(r.roomId(), "seed"); assertFalse(s.authorized(r.roomId(), "seed", "sender-secret-token")); }
 }

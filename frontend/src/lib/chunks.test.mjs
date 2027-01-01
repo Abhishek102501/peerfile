@@ -26,3 +26,9 @@ test('ice servers: STUN default, TURN only from env',()=>{
  assert.equal(s.length,2);assert.equal(s[1].username,'u');});
 test('frame size within browser limits',()=>assert.ok(FRAME_SIZE<=16*1024));
 test('formatBytes',()=>{assert.equal(formatBytes(512),'512 B');assert.equal(formatBytes(1536),'1.5 KB');});
+
+test('only inert types may be opened on our origin', async () => {
+  const { openableType } = await import('./chunks.mjs');
+  for (const t of ['text/html', 'TEXT/HTML; charset=utf-8', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', 'application/javascript', '', undefined]) assert.equal(openableType(t), null, String(t));
+  assert.equal(openableType('Application/PDF'), 'application/pdf'); assert.equal(openableType('image/png'), 'image/png');
+});

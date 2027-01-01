@@ -2,11 +2,16 @@ package com.peerfile.service;
 import com.peerfile.model.Models.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.*;
 import java.util.*; import java.util.concurrent.*;
 @Service public class RoomService {
  private final Map<String,Room> rooms = new ConcurrentHashMap<>();
+ // roomId -> peerId -> secret. Kept out of Room so it is never serialized:
+ // peer ids are public to everyone holding the room code, tokens are not.
+ private final Map<String,Map<String,String>> tokens = new ConcurrentHashMap<>();
  private final Duration ttl; private final int maxPeers;
  private static final char[] ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789".toCharArray(); // no look-alikes
  private final SecureRandom random = new SecureRandom();
@@ -27,26 +32,36 @@ import java.util.*; import java.util.concurrent.*;
   else do { id = newCode(); } while (rooms.containsKey(id));
   Room room = new Room(id, r.manifest(),
     new CopyOnWriteArrayList<>(List.of(new Peer(r.peerId(), Instant.now(), allChunks(r.manifest())))), Instant.now());
-  rooms.put(id, room); return room;
+  rooms.put(id, room); remember(id, r.peerId(), r.token()); return room;
  }
  public Room join(String id, JoinRoomRequest r) {
   Room room = get(id);
   synchronized (room) {
    var existing = room.peers().stream().filter(p -> p.peerId().equals(r.peerId())).findFirst();
+   if (existing.isPresent() && !authorized(room.roomId(), r.peerId(), r.token())) throw new SecurityException("Peer id already in use");
    if (existing.isEmpty() && room.peers().size() >= maxPeers) throw new IllegalStateException("Room is full");
    room.peers().removeIf(p -> p.peerId().equals(r.peerId()));
    // Re-join must NOT wipe a seeder's haveChunks (sender testing own room / reconnect).
    room.peers().add(new Peer(r.peerId(), existing.map(Peer::joinedAt).orElse(Instant.now()),
      existing.map(Peer::haveChunks).orElse(List.of())));
+   remember(room.roomId(), r.peerId(), r.token());
   }
   return room;
  }
  public Room get(String id) {
   if (id == null) throw new NoSuchElementException("Room not found");
   Room r = rooms.get(id.toUpperCase(Locale.ROOT));
-  if (r == null || expired(r)) { if (r != null) rooms.remove(r.roomId()); throw new NoSuchElementException("Room not found or expired: " + id); }
+  if (r == null || expired(r)) { if (r != null) { rooms.remove(r.roomId()); tokens.remove(r.roomId()); } throw new NoSuchElementException("Room not found or expired: " + id); }
   return r;
  }
+ private void remember(String roomId, String peerId, String token) {
+  tokens.computeIfAbsent(roomId, k -> new ConcurrentHashMap<>()).put(peerId, token == null ? "" : token); }
+ /** True only if token is the secret this peer created/joined the room with. */
+ public boolean authorized(String id, String peerId, String token) {
+  var peers = id == null || peerId == null ? null : tokens.get(id.toUpperCase(Locale.ROOT));
+  String known = peers == null ? null : peers.get(peerId);
+  return known != null && MessageDigest.isEqual(known.getBytes(StandardCharsets.UTF_8),
+    (token == null ? "" : token).getBytes(StandardCharsets.UTF_8)); }
  public boolean hasPeer(String id, String peerId) {
   try { return get(id).peers().stream().anyMatch(p -> p.peerId().equals(peerId)); }
   catch (NoSuchElementException e) { return false; } }
@@ -59,11 +74,15 @@ import java.util.*; import java.util.concurrent.*;
  }
  public void leave(String id, String peerId) {
   Room r = rooms.get(id.toUpperCase(Locale.ROOT));
-  if (r != null) r.peers().removeIf(p -> p.peerId().equals(peerId));
+  if (r == null) return;
+  synchronized (r) {
+   r.peers().removeIf(p -> p.peerId().equals(peerId));
+   var t = tokens.get(r.roomId()); if (t != null) t.remove(peerId);
+  }
  }
  public int roomCount() { purgeExpired(); return rooms.size(); }
  private boolean expired(Room r) { return Instant.now().isAfter(r.createdAt().plus(ttl)); }
- private void purgeExpired() { rooms.values().removeIf(this::expired); }
+ private void purgeExpired() { rooms.values().removeIf(r -> { if (!expired(r)) return false; tokens.remove(r.roomId()); return true; }); }
  private String newCode() { // 10 chars from 31-symbol alphabet ≈ 49 bits — guessing is infeasible with rate limiting
   var sb = new StringBuilder(10);
   for (int i = 0; i < 10; i++) sb.append(ALPHABET[random.nextInt(ALPHABET.length)]);

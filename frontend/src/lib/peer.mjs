@@ -38,7 +38,8 @@ export function iceServersFromEnv(env = {}) {
 
 const hubs = new Map();
 class SignalingHub {
-  constructor(url, roomId, peerId) {
+  constructor(url, roomId, peerId, token) {
+    this.token = token; // secret proving we own peerId (peer ids are public)
     this.key = url + '|' + roomId + '|' + peerId;
     this.url = url; this.roomId = roomId; this.peerId = peerId;
     this.handlers = new Map(); this.presence = 0; this.queue = [];
@@ -47,8 +48,9 @@ class SignalingHub {
   }
   connectWs() {
     if (this.closed) return;
-    this.ws = new WebSocket(this.url);
-    this.ws.onopen = () => { this.reconnects = 0; this.rawSend({ type: 'register' });
+    clearTimeout(this.reconnectTimer); this.reconnectTimer = null;
+    const ws = this.ws = new WebSocket(this.url);
+    this.ws.onopen = () => { this.reconnects = 0; this.register();
       for (const m of this.queue.splice(0)) this.rawSend(m); };
     this.ws.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
@@ -63,13 +65,17 @@ class SignalingHub {
       else if (m.from) { const q = this.pendingSignals.get(m.from) || []; q.push(m); this.pendingSignals.set(m.from, q); }
     };
     this.ws.onclose = () => {
-      if (this.closed) return;
-      if (this.reconnects < 5) { const d = Math.min(8000, 500 * 2 ** this.reconnects++); setTimeout(() => this.connectWs(), d); }
-      else for (const h of this.handlers.values()) h.onError(new Error('Signaling WebSocket closed. Check backend URL / network.'));
+      if (this.closed || this.ws !== ws) return;
+      // Never give up while a share/download is alive: laptop sleep, Wi-Fi
+      // change or a tracker cold start easily outlast a fixed retry budget.
+      const d = Math.min(8000, 500 * 2 ** Math.min(this.reconnects++, 4));
+      clearTimeout(this.reconnectTimer); this.reconnectTimer = setTimeout(() => this.connectWs(), d);
+      if (this.reconnects === 5) for (const h of this.handlers.values()) h.onNotice(new Error('Signaling connection lost — still reconnecting…'));
     };
     this.ws.onerror = () => {};
   }
-  reregister() { if (this.ws?.readyState === 1) this.rawSend({ type: 'register' }); else if (!this.closed && this.ws?.readyState !== 0) this.connectWs(); }
+  register() { this.rawSend({ type: 'register', token: this.token }); }
+  reregister() { if (this.ws?.readyState === 1) this.register(); else if (!this.closed && this.ws?.readyState !== 0) this.connectWs(); }
   rawSend(m) { if (this.ws?.readyState === 1) this.ws.send(JSON.stringify({ roomId: this.roomId, from: this.peerId, ...m })); }
   send(to, m) { const msg = { to, ...m }; if (this.ws?.readyState === 1) this.rawSend(msg); else this.queue.push(msg); }
   get bufferedAmount() { return this.ws?.bufferedAmount || 0; }
@@ -86,52 +92,79 @@ class SignalingHub {
   acquire() { this.presence++; }
   release() { this.presence = Math.max(0, this.presence - 1); this.maybeClose(); }
   maybeClose() {
-    if (!this.handlers.size && !this.presence) { this.closed = true; hubs.delete(this.key); try { this.ws?.close(); } catch {} }
+    if (!this.handlers.size && !this.presence) { this.closed = true; clearTimeout(this.reconnectTimer); hubs.delete(this.key); try { this.ws?.close(); } catch {} }
   }
 }
-function hubFor(url, roomId, peerId) {
+function hubFor(url, roomId, peerId, token) {
   const key = url + '|' + roomId + '|' + peerId;
-  if (!hubs.has(key)) hubs.set(key, new SignalingHub(url, roomId, peerId));
+  if (!hubs.has(key)) hubs.set(key, new SignalingHub(url, roomId, peerId, token));
   return hubs.get(key);
 }
 /** Register sender presence on signaling immediately at share time. */
-export function registerPresence({ roomId, peerId, signalingUrl }) {
-  const hub = hubFor(signalingUrl, roomId, peerId); hub.acquire();
+export function registerPresence({ roomId, peerId, token, signalingUrl }) {
+  const existed = hubs.has(signalingUrl + '|' + roomId + '|' + peerId);
+  const hub = hubFor(signalingUrl, roomId, peerId, token); hub.acquire();
+  if (existed) hub.reregister(); // room was recreated: tracker forgot us
   return () => hub.release();
 }
 
 export class PeerLink {
-  constructor({ roomId, peerId, remoteId, signalingUrl, iceServers, onChunk, onOpen, onState, onError, onNotice, onRelayMode, connectTimeoutMs = 30000, relayTimeoutMs = RELAY_TIMEOUT_MS }) {
+  constructor({ roomId, peerId, token, remoteId, signalingUrl, iceServers, onChunk, onOpen, onState, onError, onNotice, onRelayMode, onDirect, connectTimeoutMs = 30000, relayTimeoutMs = RELAY_TIMEOUT_MS }) {
     this.roomId = roomId; this.peerId = peerId; this.remoteId = remoteId;
     this.onChunk = onChunk; this.onOpen = onOpen; this.onState = onState || (() => {});
     this.onError = onError || (() => {}); this.onNotice = onNotice || this.onError;
-    this.onRelayMode = onRelayMode || (() => {}); this.signalingUrl = signalingUrl;
-    this.closed = false; this.iceQueue = []; this.remoteSet = false;
-    this.partial = new Map(); this.opened = false; this.relay = false;
+    this.onRelayMode = onRelayMode || (() => {}); this.onDirect = onDirect || (() => {}); this.signalingUrl = signalingUrl;
+    this.closed = false;
     this.initiator = false; this.offerRetries = 0; this.offlineNotified = false;
-    this.pc = new RTCPeerConnection({ iceServers: iceServers || iceServersFromEnv(import.meta.env || {}) });
-    this.pc.onicecandidate = e => { if (e.candidate) this.send({ type: 'ice', payload: e.candidate }); };
-    this.pc.ondatachannel = e => this.bind(e.channel);
-    this.pc.onconnectionstatechange = () => {
-      const s = this.pc.connectionState; this.onState(s);
+    this.iceServers = iceServers || iceServersFromEnv(import.meta.env || {});
+    this.timeoutMs = Math.min(relayTimeoutMs, connectTimeoutMs);
+    this.hub = hubFor(signalingUrl, roomId, peerId, token);
+    this.createPc();
+    this.hub.attach(remoteId, this);
+  }
+  /** Fresh connection state. Also used when the remote starts over (cancel +
+   * rejoin): answering its new offer from the old pc can never connect. */
+  createPc() {
+    const oldPc = this.pc, oldCh = this.channel;
+    this.pc = null; this.channel = null;
+    try { oldCh?.close(); } catch {} try { oldPc?.close(); } catch {}
+    this.iceQueue = []; this.localIce = []; this.remoteSet = false; this.lastAnswer = null; this.remoteOffer = null;
+    this.partial = new Map(); this.opened = false; this.relay = false;
+    const pc = this.pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    pc.onicecandidate = e => { if (!e.candidate || this.pc !== pc) return;
+      // Offer must reach the remote before its candidates, or a remote that is
+      // about to reset would apply them to its old connection.
+      if (this.initiator && !this.lastOffer) this.localIce.push(e.candidate);
+      else this.send({ type: 'ice', payload: e.candidate }); };
+    pc.ondatachannel = e => { if (this.pc === pc) this.bind(e.channel); };
+    pc.onconnectionstatechange = () => {
+      if (this.pc !== pc) return;
+      const s = pc.connectionState; this.onState(s);
       // Direct path dead (strict NAT, STUN-only): fall back to tracker relay
       // instead of failing the transfer. P2P remains primary when it works.
       if ((s === 'failed' || s === 'closed') && !this.closed) this.enableRelay('peer connection ' + s);
     };
-    this.pc.oniceconnectionstatechange = () => this.onState('ice:' + this.pc.iceConnectionState);
-    this.hub = hubFor(signalingUrl, roomId, peerId);
-    this.hub.attach(remoteId, this);
+    pc.oniceconnectionstatechange = () => { if (this.pc === pc) this.onState('ice:' + pc.iceConnectionState); };
     // Reproduced live: signaling OK, DataChannel never opens (cloud NAT).
     // Don't hang to the old 30s timeout — switch to relay after ~8s.
-    this.timer = setTimeout(() => { if (!this.opened && !this.closed) this.enableRelay('no direct connection in ' + Math.round(relayTimeoutMs / 1000) + 's'); },
-      Math.min(relayTimeoutMs, connectTimeoutMs));
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => { if (!this.opened && !this.closed) this.enableRelay('no direct connection in ' + Math.round(this.timeoutMs / 1000) + 's'); }, this.timeoutMs);
   }
   async handleSignal(m) {
+    let pc = this.pc;
     try {
       if (m.type === 'offer') {
-        if (this.remoteSet && this.lastAnswer) { this.send({ type: 'answer', payload: this.lastAnswer }); return; }
-        await this.pc.setRemoteDescription(m.payload); this.remoteSet = true; await this.flushIce();
-        const a = await this.pc.createAnswer(); await this.pc.setLocalDescription(a); this.lastAnswer = a;
+        const id = m.payload?.sdp;
+        if (this.remoteOffer !== null && this.remoteOffer === id) { // resent offer
+          if (this.lastAnswer) this.send({ type: 'answer', payload: this.lastAnswer });
+          return;
+        }
+        if (this.remoteOffer !== null) this.createPc(); // remote restarted
+        pc = this.pc; this.remoteOffer = id;
+        await pc.setRemoteDescription(m.payload); if (this.pc !== pc) return;
+        this.remoteSet = true; await this.flushIce();
+        const a = await pc.createAnswer(); await pc.setLocalDescription(a); if (this.pc !== pc) return;
+        this.lastAnswer = a;
         this.send({ type: 'answer', payload: a });
       } else if (m.type === 'answer') {
         if (!this.remoteSet) { await this.pc.setRemoteDescription(m.payload); this.remoteSet = true; await this.flushIce(); }
@@ -166,16 +199,17 @@ export class PeerLink {
         this.errorTimer = setTimeout(() => { this.errorNotified = false; }, 10000);
       }
       if (m.type === 'offer' || m.type === 'answer') this.offlineNotified = false;
-    } catch (err) { this.onError(err); }
+    } catch (err) { if (this.pc === pc && !this.closed) this.onError(err); }
   }
   async flushIce() { for (const c of this.iceQueue.splice(0)) await this.pc.addIceCandidate(c).catch(() => {}); }
   send(m) { this.hub.send(this.remoteId, m); }
   bind(ch) {
     this.channel = ch; ch.binaryType = 'arraybuffer'; ch.bufferedAmountLowThreshold = 1024 * 1024;
-    ch.onopen = () => { const wasRelay = this.relay; this.relay = false; this.opened = true; clearTimeout(this.timer); this.onState('open'); if (!wasRelay) this.onOpen?.(); };
-    ch.onclose = () => { this.onState('channel-closed'); if (!this.closed) this.enableRelay('data channel closed'); };
-    ch.onerror = () => { if (!this.closed && !this.opened) this.enableRelay('data channel error'); };
+    ch.onopen = () => { if (this.channel !== ch) return; const wasRelay = this.relay; this.relay = false; this.opened = true; clearTimeout(this.timer); this.onState('open'); this.onDirect(); if (!wasRelay) this.onOpen?.(); };
+    ch.onclose = () => { if (this.channel !== ch) return; this.onState('channel-closed'); if (!this.closed) this.enableRelay('data channel closed'); };
+    ch.onerror = () => { if (this.channel === ch && !this.closed && !this.opened) this.enableRelay('data channel error'); };
     ch.onmessage = e => {
+      if (this.channel !== ch) return;
       if (typeof e.data === 'string') { try { this.onChunk?.(JSON.parse(e.data)); } catch {} return; }
       if (e.data.byteLength < HEADER) return;
       const v = new DataView(e.data); const index = v.getUint32(0), offset = v.getUint32(4), total = v.getUint32(8);
@@ -186,10 +220,12 @@ export class PeerLink {
     };
   }
   async connect() {
+    this.initiator = true;
     const ch = this.pc.createDataChannel('peerfile', { ordered: true }); this.bind(ch);
     const offer = await this.pc.createOffer(); await this.pc.setLocalDescription(offer);
-    this.initiator = true; this.lastOffer = offer;
+    this.lastOffer = offer;
     this.send({ type: 'offer', payload: offer });
+    for (const c of this.localIce.splice(0)) this.send({ type: 'ice', payload: c });
   }
   isOpen() { return this.relay ? this.hub.wsOpen : this.channel?.readyState === 'open'; }
   /** Switch transport to tracker WebSocket relay. Idempotent; fires onOpen so
@@ -206,7 +242,8 @@ export class PeerLink {
   async sendChunk(file, manifest, index) {
     const c = manifest.chunks[index]; if (!c) return;
     const buf = new Uint8Array(await file.slice(index * manifest.chunkSize, index * manifest.chunkSize + c.size).arrayBuffer());
-    if (this.channel?.readyState !== 'open') {
+    const ch = this.channel; // pin: a reset mid-chunk must not mix connections
+    if (ch?.readyState !== 'open') {
       if (!this.relay) return;
       while (this.hub.bufferedAmount > 4 * 1024 * 1024) { // relay backpressure
         if (this.closed || !this.hub.wsOpen) return;
@@ -216,14 +253,15 @@ export class PeerLink {
       return;
     }
     for (let off = 0; off < buf.byteLength; off += FRAME_SIZE) {
-      while (this.channel.bufferedAmount > 4 * 1024 * 1024) {
-        if (this.channel.readyState !== 'open') return;
-        await new Promise(r => { const t = setTimeout(r, 250); this.channel.addEventListener('bufferedamountlow', () => { clearTimeout(t); r(); }, { once: true }); });
+      while (ch.bufferedAmount > 4 * 1024 * 1024) {
+        if (ch.readyState !== 'open') return;
+        await new Promise(r => { const t = setTimeout(r, 250); ch.addEventListener('bufferedamountlow', () => { clearTimeout(t); r(); }, { once: true }); });
       }
       const piece = buf.subarray(off, Math.min(buf.byteLength, off + FRAME_SIZE));
       const framed = new Uint8Array(HEADER + piece.byteLength); const v = new DataView(framed.buffer);
       v.setUint32(0, index); v.setUint32(4, off); v.setUint32(8, buf.byteLength); framed.set(piece, HEADER);
-      this.channel.send(framed.buffer);
+      if (ch.readyState !== 'open') return;
+      ch.send(framed.buffer);
     }
   }
   close() { this.closed = true; clearTimeout(this.timer); clearTimeout(this.retryTimer);

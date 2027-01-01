@@ -103,4 +103,14 @@ class SignalingHandlerTest {
   verify(leecher).sendMessage(cap.capture());
   assertTrue(cap.getValue().getPayload().contains("peer-offline"));
  }
+ @Test void registerWithWrongTokenCannotHijackPeer() throws Exception {
+  rooms.join(roomId, new JoinRoomRequest("victim", "victim-secret-token"));
+  var thief = session(); var victim = session();
+  handler.handleTextMessage(thief, new TextMessage(relay("register","victim","x",",\"token\":\"wrong\"")));
+  var cap = ArgumentCaptor.forClass(TextMessage.class);
+  verify(thief).sendMessage(cap.capture());
+  assertTrue(cap.getValue().getPayload().contains("token rejected"));
+  handler.handleTextMessage(victim, new TextMessage(relay("register","victim","x",",\"token\":\"victim-secret-token\"")));
+  verify(victim, never()).sendMessage(any());
+ }
 }

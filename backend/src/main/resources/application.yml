@@ -14,6 +14,7 @@ peerfile:
   room-ttl-hours: ${PEERFILE_ROOM_TTL_HOURS:2}
   max-peers-per-room: ${PEERFILE_MAX_PEERS:20}
   rate-limit-per-minute: ${PEERFILE_RATE_LIMIT:30}
+  client-ip-header: ${PEERFILE_CLIENT_IP_HEADER:}
 logging:
   level:
     root: INFO

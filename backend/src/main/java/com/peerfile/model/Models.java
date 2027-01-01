@@ -13,9 +13,12 @@ public final class Models {
    @Min(1024) @Max(1048576) int chunkSize,
    @Pattern(regexp="[0-9a-fA-F]{64}", message="fileSha256 must be 64 hex chars") String fileSha256,
    @NotNull @Size(max=100000) List<@Valid ChunkMeta> chunks, Instant createdAt) {}
- public record CreateRoomRequest(@NotBlank @Size(max=64) String peerId, @NotNull @Valid FileManifest manifest, @Size(max=12) String roomId) {
-   public CreateRoomRequest(String peerId, FileManifest manifest) { this(peerId, manifest, null); } }
- public record JoinRoomRequest(@NotBlank @Size(max=64) String peerId) {}
+ public record CreateRoomRequest(@NotBlank @Size(max=64) String peerId, @NotNull @Valid FileManifest manifest, @Size(max=12) String roomId,
+   @NotBlank @Size(min=16, max=128) String token) {
+   public CreateRoomRequest(String peerId, FileManifest manifest) { this(peerId, manifest, null, null); }
+   public CreateRoomRequest(String peerId, FileManifest manifest, String roomId) { this(peerId, manifest, roomId, null); } }
+ public record JoinRoomRequest(@NotBlank @Size(max=64) String peerId, @NotBlank @Size(min=16, max=128) String token) {
+   public JoinRoomRequest(String peerId) { this(peerId, null); } }
  public record Peer(String peerId, Instant joinedAt, List<Integer> haveChunks) {}
  public record Room(String roomId, FileManifest manifest, List<Peer> peers, Instant createdAt) {}
  public record ApiError(String error, String code, int status) {}

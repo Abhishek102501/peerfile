@@ -60,4 +60,11 @@ export function formatBytes(n) {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return n.toFixed(i ? 1 : 0) + ' ' + u[i];
 }
+/** MIME type that is safe to open in a tab, or null. A blob: URL runs on OUR
+ * origin, so HTML/SVG/XML from a sender would execute as PeerFile itself. */
+const OPENABLE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|video\/(mp4|webm|ogg|quicktime)|audio\/[a-z0-9.+-]+|application\/pdf|text\/plain)$/;
+export function openableType(mimeType) {
+  const t = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  return OPENABLE.test(t) ? t : null;
+}
 export const ROOM_CODE_RE = /^[A-Z0-9]{6,12}$/;
