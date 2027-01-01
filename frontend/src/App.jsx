@@ -26,6 +26,7 @@ export default function App() {
   const [log, setLog] = useState([]);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('idle');
+  const [mode, setMode] = useState('p2p'); // 'p2p' | 'relay' (tracker fallback)
   const [speed, setSpeed] = useState(0);
   const [download, setDownload] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -77,7 +78,9 @@ export default function App() {
           say('Peer ' + other.peerId + ' joined ' + roomId + ', connecting…');
           const link = new PeerLink({ roomId, peerId, remoteId: other.peerId, signalingUrl: WS,
             onState: s => setStatus(s), onError: e => say('⚠️ ' + e.message),
-            onOpen: () => say('Seeding ' + file.name + ' to ' + other.peerId),
+            onNotice: e => say('⚠️ ' + e.message),
+            onRelayMode: () => { setMode('relay'); say('🔁 Relay mode via tracker (direct WebRTC unavailable) — seeding ' + file.name); },
+            onOpen: () => say('Seeding ' + file.name + ' to ' + other.peerId + (link.relay ? ' via relay' : ' peer-to-peer')),
             onChunk: async m => { if (m.type === 'want' && Number.isInteger(m.index)) await link.sendChunk(file, manifest, m.index); } });
           linksRef.current.set(key, link);
         }
@@ -87,7 +90,7 @@ export default function App() {
 
   async function join() {
     const code = roomInput.trim().toUpperCase();
-    setError(''); setDownload(null); setProgress(0); setPaused(false);
+    setError(''); setDownload(null); setProgress(0); setPaused(false); setMode('p2p');
     if (!ROOM_CODE_RE.test(code)) { fail(new Error('Enter a valid room code (6–12 letters/digits).')); return; }
     if (dlRef.current?.active) { fail(new Error('A download is already running — cancel it first.')); return; }
     setBusy(true);
@@ -126,15 +129,21 @@ export default function App() {
     linksRef.current.get(key)?.close();
     const link = new PeerLink({ roomId: room.roomId, peerId, remoteId: seed.peerId, signalingUrl: WS,
       onState: s => setStatus(s),
-      onError: e => { say('⚠️ ' + e.message); for (const i of [...dl.inflight.keys()]) dl.inflight.delete(i); },
-      onOpen: () => { say('Connected to ' + seed.peerId + ' — downloading (rarest-first)'); pump(dl); },
+      onNotice: e => say('⚠️ ' + e.message),
+      // Fatal (sender offline in relay, signaling dead): clear the running
+      // flag so Join & download retries immediately, no Cancel needed.
+      onError: e => { fail(e); stopDownload('failed — tap Join & download to retry'); },
+      onRelayMode: reason => { setMode('relay');
+        say('🔁 Relay mode via tracker (' + reason + ') — chunks still SHA-256 verified');
+        dl.inflight.clear(); },
+      onOpen: () => { say('Connected to ' + seed.peerId + (link.relay ? ' via relay' : ' peer-to-peer') + ' — downloading (rarest-first)'); pump(dl); },
       onChunk: m => onChunkData(dl, link, m) });
     linksRef.current.set(key, link);
     link.connect().catch(fail);
   }
   function pump(dl) {
     if (!dl.active || dl.paused) return;
-    const open = [...linksRef.current.values()].filter(l => l.channel?.readyState === 'open');
+    const open = [...linksRef.current.values()].filter(l => l.isOpen());
     if (!open.length) return;
     const missing = dl.bitmap.missing().filter(i => !dl.inflight.has(i));
     const order = rarestFirst(missing, availabilityFromPeers(dl.seeds));
@@ -186,16 +195,20 @@ export default function App() {
     const dl = dlRef.current; if (!dl) return;
     dl.paused = !dl.paused; setPaused(dl.paused); say(dl.paused ? 'Paused' : 'Resumed'); if (!dl.paused) pump(dl);
   }
+  function stopDownload(statusText) {
+    const dl = dlRef.current; if (dl) { dl.active = false; clearInterval(dl.watchdog); dl.inflight.clear(); }
+    setStatus(statusText); setBusy(false);
+  }
   function cancel() {
-    const dl = dlRef.current; if (dl) { dl.active = false; clearInterval(dl.watchdog); }
+    stopDownload('cancelled');
     for (const l of linksRef.current.values()) l.close(); linksRef.current.clear();
-    setStatus('cancelled'); say('Cancelled. Partial chunks kept for resume.');
+    say('Cancelled. Partial chunks kept for resume.');
   }
   const eta = speed > 0 && dlRef.current ? Math.max(0, Math.round((dlRef.current.manifest.size - dlRef.current.bytes) / speed)) : null;
 
   return <main>
     <h1>PeerFile</h1>
-    <p>P2P file distribution — bytes flow peer-to-peer over WebRTC, tracker only introduces peers. Keep the sender tab open until transfer completes. Your peer id: <code>{peerId}</code> · Status: <strong aria-live="polite">{status}</strong></p>
+    <p>P2P file distribution — bytes flow peer-to-peer over WebRTC, tracker only introduces peers. Keep the sender tab open until transfer completes. Your peer id: <code>{peerId}</code> · Status: <strong aria-live="polite">{status}</strong> · Mode: <strong>{mode === 'relay' ? '🔁 Relay via tracker (fallback)' : 'Peer-to-peer WebRTC'}</strong></p>
     {error && <div className="card error" role="alert">{error}</div>}
     <section className="card" aria-label="Share a file">
       <h2>Share a file</h2>

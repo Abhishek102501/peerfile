@@ -3,7 +3,7 @@ import test from 'node:test'; import assert from 'node:assert';
 // Fakes for browser globals used by peer.mjs
 class FakeWS {
   static instances = [];
-  constructor(url) { this.url = url; this.readyState = 0; this.sent = []; FakeWS.instances.push(this);
+  constructor(url) { this.url = url; this.readyState = 0; this.sent = []; this.bufferedAmount = 0; FakeWS.instances.push(this);
     queueMicrotask(() => { this.readyState = 1; this.onopen?.(); }); }
   send(s) { this.sent.push(JSON.parse(s)); }
   close() { this.readyState = 3; this.onclose?.(); }
@@ -24,7 +24,9 @@ const { PeerLink, registerPresence } = await import('./peer.mjs');
 const tick = () => new Promise(r => setTimeout(r, 10));
 const mk = (roomId, remoteId, extra = {}) => new PeerLink({
   roomId, peerId: 'me', remoteId, signalingUrl: 'ws://t/ws', iceServers: [],
-  onChunk() {}, onOpen() {}, onState() {}, onError: extra.onError || (() => {}),
+  onChunk: extra.onChunk || (() => {}), onOpen: extra.onOpen || (() => {}),
+  onState() {}, onError: extra.onError || (() => {}), onNotice: extra.onNotice,
+  onRelayMode: extra.onRelayMode, relayTimeoutMs: extra.relayTimeoutMs,
   connectTimeoutMs: extra.connectTimeoutMs ?? 60000 });
 
 test('presence registers sender on signaling immediately at share time', async () => {
@@ -73,5 +75,66 @@ test('duplicate offer resends answer instead of crashing', async () => {
   const offer = { type: 'offer', from: 'leecher', to: 'me', payload: { type: 'offer', sdp: 'x' } };
   ws.deliver(offer); await tick(); ws.deliver(offer); await tick();
   assert.equal(ws.sent.filter(m => m.type === 'answer').length, 2);
+  link.close();
+});
+
+test('no DataChannel in time -> relay mode, want/chunk over tracker WS', async () => {
+  FakeWS.instances = [];
+  const got = []; let relayReason = null, opened = 0;
+  const link = mk('ROOM5', 'seed', { relayTimeoutMs: 30,
+    onChunk: m => got.push(m), onOpen: () => opened++,
+    onRelayMode: r => { relayReason = r; } });
+  await link.connect(); await tick();
+  assert.equal(link.relay, false, 'P2P primary during grace period');
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(link.relay, true); assert.ok(relayReason); assert.equal(opened, 1);
+  assert.equal(link.isOpen(), true);
+  const ws = FakeWS.instances[0];
+  link.request(2);
+  assert.deepEqual(ws.sent.at(-1), { roomId: 'ROOM5', from: 'me', to: 'seed', type: 'relay-want', index: 2 });
+  const payload = new Uint8Array([1, 2, 3, 250]);
+  ws.deliver({ type: 'relay-chunk', from: 'seed', to: 'me', index: 2, data: Buffer.from(payload).toString('base64') });
+  assert.equal(got.length, 1); assert.equal(got[0].type, 'chunk-data'); assert.equal(got[0].via, 'relay');
+  assert.deepEqual([...new Uint8Array(got[0].data)], [1, 2, 3, 250]);
+  link.close();
+});
+
+test('sender serves relay-want with base64 relay-chunk', async () => {
+  FakeWS.instances = [];
+  const wants = [];
+  const link = mk('ROOM6', 'leecher', { relayTimeoutMs: 30, onChunk: m => wants.push(m) });
+  await tick(); await new Promise(r => setTimeout(r, 60));
+  assert.equal(link.relay, true);
+  const ws = FakeWS.instances[0];
+  ws.deliver({ type: 'relay-want', from: 'leecher', to: 'me', index: 0 });
+  assert.deepEqual(wants, [{ type: 'want', index: 0, via: 'relay' }]);
+  const file = { slice: () => ({ arrayBuffer: async () => new Uint8Array([9, 8, 7]).buffer }) };
+  await link.sendChunk(file, { chunkSize: 262144, chunks: [{ index: 0, size: 3 }] }, 0);
+  const sent = ws.sent.at(-1);
+  assert.equal(sent.type, 'relay-chunk'); assert.equal(sent.to, 'leecher');
+  assert.deepEqual([...Buffer.from(sent.data, 'base64')], [9, 8, 7]);
+  link.close();
+});
+
+test('DataChannel opening in time prevents relay', async () => {
+  FakeWS.instances = [];
+  let relayed = false;
+  const link = mk('ROOM7', 'seed', { relayTimeoutMs: 40, onRelayMode: () => { relayed = true; } });
+  await link.connect(); await tick();
+  link.channel.readyState = 'open'; link.channel.onopen();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(link.relay, false); assert.equal(relayed, false); assert.equal(link.isOpen(), true);
+  link.close();
+});
+
+test('peer-offline in relay mode is fatal (caller clears running flag)', async () => {
+  FakeWS.instances = [];
+  const errors = [];
+  const link = mk('ROOM8', 'seed', { relayTimeoutMs: 30, onError: e => errors.push(e.message) });
+  await link.connect(); await tick();
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(link.relay, true);
+  FakeWS.instances[0].deliver({ type: 'peer-offline', from: 'seed', to: 'me' });
+  assert.equal(errors.length, 1); assert.match(errors[0], /offline/);
   link.close();
 });

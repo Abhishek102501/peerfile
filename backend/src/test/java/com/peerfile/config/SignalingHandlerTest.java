@@ -1,5 +1,4 @@
-package com.peerfile.config;
-import com.peerfile.config.SignalingHandler;
+package com.peerfile.config; // same package: handleTextMessage is protected
 import com.peerfile.model.Models.*;
 import com.peerfile.service.RoomService;
 import org.junit.jupiter.api.Test;
@@ -47,5 +46,61 @@ class SignalingHandlerTest {
   var cap = ArgumentCaptor.forClass(TextMessage.class);
   verify(ghost).sendMessage(cap.capture());
   assertTrue(cap.getValue().getPayload().contains("Peer not in room"));
+ }
+ // ---- Relay fallback (WebRTC timeout -> tracker relay) ----
+ String relay(String type, String from, String to, String extra) {
+  return "{\"type\":\"" + type + "\",\"roomId\":\"" + roomId + "\",\"from\":\"" + from
+    + "\",\"to\":\"" + to + "\"" + extra + "}";
+ }
+ WebSocketSession registered(String peer) throws Exception {
+  var s = session();
+  handler.handleTextMessage(s, new TextMessage(msg("register", peer, "x")));
+  clearInvocations(s); return s;
+ }
+ @Test void relayWantAndChunkForwardedBetweenRoomPeers() throws Exception {
+  var seed = registered("seed"); var leecher = registered("leecher");
+  handler.handleTextMessage(leecher, new TextMessage(relay("relay-want","leecher","seed",",\"index\":0")));
+  var cap = ArgumentCaptor.forClass(TextMessage.class);
+  verify(seed).sendMessage(cap.capture());
+  assertTrue(cap.getValue().getPayload().contains("relay-want"));
+  String data = Base64.getEncoder().encodeToString(new byte[262144]);
+  handler.handleTextMessage(seed, new TextMessage(relay("relay-chunk","seed","leecher",
+    ",\"index\":0,\"data\":\"" + data + "\"")));
+  verify(leecher).sendMessage(cap.capture());
+  assertTrue(cap.getValue().getPayload().contains("relay-chunk"));
+ }
+ @Test void relayRejectsBadIndexWrongSizeAndOutsiderRecipient() throws Exception {
+  var seed = registered("seed"); var leecher = registered("leecher");
+  handler.handleTextMessage(leecher, new TextMessage(relay("relay-want","leecher","seed",",\"index\":9")));
+  handler.handleTextMessage(seed, new TextMessage(relay("relay-chunk","seed","leecher",
+    ",\"index\":0,\"data\":\"" + Base64.getEncoder().encodeToString(new byte[10]) + "\"")));
+  handler.handleTextMessage(leecher, new TextMessage(relay("relay-want","leecher","ghost",",\"index\":0")));
+  var cap = ArgumentCaptor.forClass(TextMessage.class);
+  verify(leecher, atLeast(2)).sendMessage(cap.capture());
+  assertTrue(cap.getAllValues().stream().anyMatch(m -> m.getPayload().contains("Invalid relay chunk index")));
+  assertTrue(cap.getAllValues().stream().anyMatch(m -> m.getPayload().contains("Recipient not in room")));
+  var cap2 = ArgumentCaptor.forClass(TextMessage.class);
+  verify(seed, atLeastOnce()).sendMessage(cap2.capture());
+  assertTrue(cap2.getAllValues().stream().anyMatch(m -> m.getPayload().contains("size mismatch")));
+ }
+ @Test void relayRateLimitEnforced() throws Exception {
+  var limited = new SignalingHandler(rooms, 2, 10_000_000);
+  var seed = session(); var leecher = session();
+  limited.handleTextMessage(seed, new TextMessage(msg("register","seed","x")));
+  limited.handleTextMessage(leecher, new TextMessage(msg("register","leecher","x")));
+  clearInvocations(seed, leecher);
+  for (int i = 0; i < 3; i++)
+   limited.handleTextMessage(leecher, new TextMessage(relay("relay-want","leecher","seed",",\"index\":0")));
+  var cap = ArgumentCaptor.forClass(TextMessage.class);
+  verify(leecher).sendMessage(cap.capture());
+  assertTrue(cap.getValue().getPayload().contains("rate limit"));
+  verify(seed, times(2)).sendMessage(any()); // only first two forwarded
+ }
+ @Test void relayToOfflinePeerNotQueued() throws Exception {
+  var leecher = registered("leecher"); // seed never registers
+  handler.handleTextMessage(leecher, new TextMessage(relay("relay-want","leecher","seed",",\"index\":0")));
+  var cap = ArgumentCaptor.forClass(TextMessage.class);
+  verify(leecher).sendMessage(cap.capture());
+  assertTrue(cap.getValue().getPayload().contains("peer-offline"));
  }
 }

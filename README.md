@@ -13,7 +13,7 @@ Leecher browser ─(2) POST /api/rooms/{id}/join─▶  (rooms w/ TTL, peer regi
 Seeder ◀═══════(4) WebRTC DataChannel: chunks, rarest-first, multi-peer ═══▶ Leecher
               per-chunk SHA-256 → IndexedDB resume → whole-file SHA-256
 ```
-The tracker never sees file bytes — only metadata (name, size, chunk hashes) + signaling relay.
+Direct P2P is primary: normally the tracker sees only metadata + signaling. If the DataChannel cannot open within ~8s (strict NAT, STUN-only), PeerFile falls back to **relay mode**: chunks travel base64 over the tracker WebSocket (validated room/peer/index/exact chunk size, rate-limited, nothing stored), still rarest-first and SHA-256-verified per chunk and whole-file. UI/log label relay mode clearly.
 
 ## Features
 - 256 KB chunking, 16 KiB DataChannel framing, per-chunk + whole-file SHA-256 (corrupt → re-request)
@@ -23,7 +23,7 @@ The tracker never sees file bytes — only metadata (name, size, chunk hashes) +
 - Drag-and-drop, multi-file sharing, QR code + shareable `?room=` link, copy code/link, history
 - Security: 10-char SecureRandom room codes, 2h room expiry, per-IP rate limiting, CORS/WS
   origin allow-list, signaling identity checks, structured API errors, manifest validation
-- TURN-ready via env (STUN default); backpressure-aware sending
+- TURN-ready via env (STUN default); automatic tracker-relay fallback if direct WebRTC times out; backpressure-aware sending
 
 ## Run
 ```bash
@@ -58,4 +58,4 @@ cd backend && mvn test    # rooms, expiry, validation, rarest-first (needs Java 
 - Tracker state in-memory (rooms lost on restart; short-lived by design — Redis if scaling out).
 - Room code is the access capability (no accounts); codes expire in 2h.
 - Final file assembly in memory — very large files may strain mobile browsers (OPFS is next).
-- Strict NATs need a TURN server (env-ready, not bundled). Sender tab must stay open.
+- Strict NATs use the tracker relay fallback (slower, rate-limited ~96 MB/min/peer) unless a TURN server is configured via env. Sender tab must stay open.
