@@ -5,19 +5,12 @@
 .pf-concept-sub{margin:14px 0 32px;color:#4b5563;font-size:clamp(15px,2vw,18px)}
 .pf-concept-frame{position:relative;overflow:hidden;border-radius:22px;padding:1.5px;background:#e5e7eb;box-shadow:0 18px 44px -24px rgba(0,0,0,.25)}
 /* travelling border light: one rotating layer, transform only */
-.pf-concept-frame::before{content:"";position:absolute;left:50%;top:50%;width:150%;aspect-ratio:1;margin:-75% 0 0 -75%;background:conic-gradient(transparent 0 8%,#2563eb 16%,transparent 26% 56%,#93c5fd 66%,transparent 76%);animation:pf-orbit 9s linear infinite paused;will-change:transform}
-.pf-concept.is-playing .pf-concept-frame::before{animation-play-state:running}
+.pf-concept-frame::before{content:"";position:absolute;left:50%;top:50%;width:150%;aspect-ratio:1;margin:-75% 0 0 -75%;background:conic-gradient(transparent 0 8%,#2563eb 16%,transparent 26% 56%,#93c5fd 66%,transparent 76%);animation:pf-orbit 9s linear infinite;will-change:transform}
 @keyframes pf-orbit{to{transform:rotate(1turn)}}
-.pf-concept-stage{position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:20.5px 20.5px 0 0;background:#05070f}
+.pf-concept-stage{position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:20.5px;background:#05070f}
 .pf-concept-stage img,.pf-concept-film,.pf-concept-film canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .pf-concept-film{opacity:0;transition:opacity .5s}
 .pf-concept-film.is-ready{opacity:1}
-.pf-concept-bar{position:relative;display:flex;align-items:center;gap:6px;padding:8px 18px 8px 10px;border-radius:0 0 20.5px 20.5px;background:#fff;border-top:1px solid #e5e7eb}
-.pf-concept-bar button{display:grid;place-items:center;width:44px;height:44px;margin:0;padding:0;border-radius:12px;background:transparent;color:#111;transition:background .2s}
-.pf-concept-bar button:hover{background:#eff6ff}
-.pf-concept-bar button:disabled{cursor:default}
-.pf-concept-track{flex:1;height:3px;margin-left:8px;border-radius:3px;background:#e5e7eb;overflow:hidden}
-.pf-concept-track i{display:block;height:100%;transform:scaleX(0);transform-origin:left;background:#2563eb}
 .pf-concept-note{max-width:62ch;margin:22px auto 0;color:#6b7280;font-size:14px;line-height:1.55;text-wrap:pretty}
-@media(max-width:560px){.pf-concept{padding:0}.pf-concept-frame{border-radius:16px}.pf-concept-stage{border-radius:14.5px 14.5px 0 0}.pf-concept-bar{border-radius:0 0 14.5px 14.5px}}
+@media(max-width:560px){.pf-concept{padding:0}.pf-concept-frame{border-radius:16px}.pf-concept-stage{border-radius:14.5px}}
 @media(prefers-reduced-motion:reduce){.pf-concept{transition:none;transform:none}.pf-concept-frame::before{animation:none}.pf-concept-film{transition:none}}

@@ -1,4 +1,4 @@
-import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { drawScene, W, H, DURATION, POSTER_TIME } from './scene.js';
 import { loadFonts } from './fonts.js';
 
@@ -6,19 +6,13 @@ const MAX_WIDTH = 1600; // sharper than this is invisible in motion and costs fr
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /**
- * The PeerFile concept film, drawn live on one canvas. Silent, loops, and only
- * runs while it is on screen. React renders on play/pause only; every frame is
- * imperative. ref: { play, pause, replay }.
+ * The PeerFile concept film, drawn live on one canvas. Autoplays silently
+ * inline, loops, has no controls, and only runs while it is on screen
+ * (a still poster frame is shown instead under prefers-reduced-motion).
+ * Every frame is imperative; React renders once.
  */
-export default function PeerFileConceptAnimation({ ref, onPlayingChange, onReady, progressRef }) {
-  const canvasRef = useRef(null); const api = useRef(null);
-  const [playing, setPlaying] = useState(() => !reducedMotion());
-  useEffect(() => { onPlayingChange?.(playing); }, [playing, onPlayingChange]);
-  useImperativeHandle(ref, () => ({
-    play: () => setPlaying(true), pause: () => setPlaying(false),
-    replay: () => { api.current?.seek(0); setPlaying(true); },
-  }), []);
-  useEffect(() => { api.current?.setPlaying(playing); }, [playing]);
+export default function PeerFileConceptAnimation({ onReady }) {
+  const canvasRef = useRef(null);
 
   useEffect(() => {
     const canvas = canvasRef.current, ctx = canvas.getContext('2d', { alpha: false });
@@ -27,7 +21,6 @@ export default function PeerFileConceptAnimation({ ref, onPlayingChange, onReady
     const draw = () => {
       ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
       drawScene(ctx, time, { textScale });
-      if (progressRef?.current) progressRef.current.style.transform = `scaleX(${time / DURATION})`;
     };
     const resize = (still = !raf) => { // a still frame is always drawn at full sharpness
       const css = canvas.clientWidth; if (!css) return;
@@ -49,12 +42,11 @@ export default function PeerFileConceptAnimation({ ref, onPlayingChange, onReady
       if (run && !raf) { last = cost = frames = 0; raf = requestAnimationFrame(tick); resize(); }
       if (!run && raf) { cancelAnimationFrame(raf); raf = 0; if (visible) resize(); }
     };
-    api.current = { setPlaying: p => { want = p; sync(); }, seek: t => { time = t; if (ready) draw(); } };
     const io = new IntersectionObserver(([e]) => { visible = e.isIntersecting; sync(); }, { threshold: .15 });
     const ro = new ResizeObserver(() => resize());
     io.observe(canvas); ro.observe(canvas); document.addEventListener('visibilitychange', sync);
     loadFonts().then(() => { if (dead) return; ready = true; resize(); onReady?.(); sync(); });
-    return () => { dead = true; cancelAnimationFrame(raf); io.disconnect(); ro.disconnect(); document.removeEventListener('visibilitychange', sync); api.current = null; };
+    return () => { dead = true; cancelAnimationFrame(raf); io.disconnect(); ro.disconnect(); document.removeEventListener('visibilitychange', sync); };
   }, []);
 
   return <canvas ref={canvasRef} width={W / 2} height={H / 2} role="img"
