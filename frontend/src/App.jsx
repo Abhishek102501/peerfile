@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import { buildManifest, Bitmap, assignChunks, sha256Hex, saveResume, loadResume, clearResume, expireResume, validateRoom, formatBytes, openableType, ROOM_CODE_RE } from './lib/chunks.mjs';
 import { PeerLink, registerPresence } from './lib/peer.mjs';
 import { chunkStore } from './lib/storage.mjs';
+import ConceptSection from './concept/ConceptSection.jsx';
 
 const API = (import.meta.env.VITE_API_URL || 'http://localhost:8080').replace(/\/$/, '');
 const WS = import.meta.env.VITE_WS_URL || 'ws://localhost:8080/ws/signaling';
@@ -56,6 +57,12 @@ export default function App() {
   const recvRef = useRef(new Map()); // roomId -> download we take part in (running, or done and sharing)
   const leavingRef = useRef(new Map()); // roomId -> pending leave request
   const [uploaded, setUploaded] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copied, setCopied] = useState('');
+  const [dlInfo, setDlInfo] = useState(null); // {name,size,roomId} of current/last download
+  const [peerCount, setPeerCount] = useState(0);
+  const [sharePeers, setSharePeers] = useState({}); // roomId -> [peerIds downloading]
+  const [sentBytes, setSentBytes] = useState({}); // roomId -> bytes seeded
   const urlRef = useRef(null);
   const say = m => setLog(l => [m, ...l].slice(0, 40));
   const fail = e => { setError(e.message || String(e)); say('⚠️ ' + (e.message || e)); };
@@ -119,7 +126,8 @@ export default function App() {
       onDirect: () => setMode('p2p'),
       onRelayMode: () => { setMode('relay'); say('🔁 Relay mode via tracker (direct WebRTC unavailable) — seeding ' + file.name); },
       onOpen: () => say('Seeding ' + file.name + ' to ' + otherId + (link.relay ? ' via relay' : ' peer-to-peer')),
-      onChunk: async m => { if (m.type === 'want' && Number.isInteger(m.index)) await link.sendChunk(file, manifest, m.index); } });
+      onChunk: async m => { if (m.type === 'want' && Number.isInteger(m.index)) { await link.sendChunk(file, manifest, m.index);
+        setSentBytes(b => ({ ...b, [roomId]: (b[roomId] || 0) + (manifest.chunks[m.index]?.size || 0) })); } } });
     linksRef.current.set(key, link);
   }
   function seedPoll(roomId, file, manifest) {
@@ -131,6 +139,7 @@ export default function App() {
       try {
         const ids = await api('/api/rooms/' + roomId + '/peers');
         if (!Array.isArray(ids)) return;
+        setSharePeers(sp => ({ ...sp, [roomId]: ids.filter(id => id !== peerId) }));
         if (!ids.includes(peerId)) { // removed after a long outage: come back as seeder
           await api('/api/rooms/' + roomId + '/join', { method: 'POST', body: JSON.stringify({ peerId, token }) });
           await api('/api/rooms/' + roomId + '/peers/' + peerId + '/have', { method: 'PUT', token, body: JSON.stringify(manifest.chunks.map(c => c.index)) });
@@ -158,7 +167,7 @@ export default function App() {
 
   async function join() {
     const code = roomInput.trim().toUpperCase();
-    setError(''); setDownload(null); setProgress(0); setPaused(false); setMode('p2p');
+    setError(''); setDownload(null); setProgress(0); setPaused(false); setMode('p2p'); setDlInfo(null); setSpeed(0);
     if (!ROOM_CODE_RE.test(code)) { fail(new Error('Enter a valid room code (6–12 letters/digits).')); return; }
     if (dlRef.current?.active) { fail(new Error('A download is already running — cancel it first.')); return; }
     if (presenceRef.current.has(code)) { fail(new Error('You are sharing this file from this tab — open the code on another device.')); return; }
@@ -175,6 +184,7 @@ export default function App() {
       if (manifest.chunks.length && !seeds.length) leaveLater(room.roomId);
       if (manifest.chunks.length && !seeds.length)
         throw new Error('Room found, but no sender is seeding (sender tab closed/refreshed?). Ask them to re-share and keep the tab open.');
+      setDlInfo({ name: manifest.name, size: manifest.size, roomId: room.roomId }); setPeerCount(0);
       say('Joined ' + room.roomId + ': ' + manifest.name + ' (' + formatBytes(manifest.size) + ', ' + manifest.chunks.length + ' chunks)');
       // Resume: bitmap + IndexedDB bytes must agree, else re-fetch missing bytes.
       const bitmap = loadResume(manifest.fileId, manifest.chunks.length);
@@ -269,7 +279,7 @@ export default function App() {
       } });
     link.full = (peer.haveChunks || []).length >= dl.manifest.chunks.length;
     link.have = new Bitmap(dl.manifest.chunks.length); for (const i of peer.haveChunks || []) link.have.set(i);
-    dl.links.set(id, link); linksRef.current.set(key, link);
+    dl.links.set(id, link); linksRef.current.set(key, link); if (dlRef.current === dl) setPeerCount(dl.links.size);
     if (initiate) link.connect().catch(e => dropLink(dl, link, e));
   }
   async function serve(dl, link, index) {
@@ -285,7 +295,7 @@ export default function App() {
   function dropRequests(dl, link) { for (const [i, f] of dl.inflight) if (f.link === link) dl.inflight.delete(i); }
   function dropLink(dl, link, err) {
     if (dl.links.get(link.remoteId) !== link) return;
-    dl.links.delete(link.remoteId); linksRef.current.delete(dl.roomId + ':' + link.remoteId);
+    dl.links.delete(link.remoteId); linksRef.current.delete(dl.roomId + ':' + link.remoteId); if (dlRef.current === dl) setPeerCount(dl.links.size);
     link.close(); dropRequests(dl, link);
     if (!dl.active) return;
     if (err && !dl.links.size) giveUp(dl, err); else pump(dl);
@@ -378,51 +388,147 @@ export default function App() {
     setStatus('cancelled'); setBusy(false);
     say('Cancelled. Partial chunks kept for resume.');
   }
+  const copy = (text, label) => { navigator.clipboard?.writeText(text); setCopied(label); setTimeout(() => setCopied(''), 2000); };
+  const groupCode = c => c.length > 5 ? c.slice(0, 5) + ' ' + c.slice(5) : c;
+  const etaText = eta => eta === null ? '' : eta < 60 ? 'about ' + eta + 's left' : 'about ' + Math.ceil(eta / 60) + ' min left';
   const eta = speed > 0 && dlRef.current ? Math.max(0, Math.round((dlRef.current.manifest.size - dlRef.current.bytes) / speed)) : null;
 
-  return <main>
-    <h1>PeerFile</h1>
-    <p>P2P file distribution — bytes flow peer-to-peer over WebRTC, tracker only introduces peers. Keep the sender tab open until transfer completes. Your peer id: <code>{peerId}</code> · Status: <strong aria-live="polite">{status}</strong> · Mode: <strong>{mode === 'relay' ? '🔁 Relay via tracker (fallback)' : 'Peer-to-peer WebRTC'}</strong></p>
-    {error && <div className="card error" role="alert">{error}</div>}
-    <section className="card" aria-label="Share a file">
-      <h2>Share a file</h2>
-      <div className="drop" tabIndex="0" role="button" aria-label="Drop files or press Enter to choose"
-        onClick={() => document.getElementById('file-input').click()}
-        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') document.getElementById('file-input').click(); }}
-        onDragOver={e => e.preventDefault()}
-        onDrop={e => { e.preventDefault(); shareFiles([...e.dataTransfer.files]); }}>
-        Drag &amp; drop files here, or click to choose (multiple allowed)
+  const downloading = dlInfo && !download && (busy || progress > 0 || paused);
+  return <div className="page">
+    <header className="site-header">
+      <a className="logo" href="#top" aria-label="PeerFile home"><span className="logo-mark" aria-hidden="true"><i /><i /><i /><i /></span>PeerFile</a>
+      <button className="menu-btn" aria-expanded={menuOpen} aria-label="Toggle navigation" onClick={() => setMenuOpen(o => !o)}>☰</button>
+      <nav className={'site-nav' + (menuOpen ? ' open' : '')} onClick={() => setMenuOpen(false)}>
+        <a href="#how">How it works</a>
+        <a href="#security">Security</a>
+        <a href="#questions">Questions</a>
+        <a href="https://github.com/Abhishek102501/peerfile" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </header>
+    <main id="top">
+      <section className="hero">
+        <h1>Send a file straight to another device</h1>
+        <p>No account and no upload to cloud storage. Keep this tab open until the other person has the file.</p>
+        {(shares.length > 0 || downloading) && <p className="hero-note">Keep this tab open while you share.</p>}
+      </section>
+      {error && <div className="alert" role="alert">{error}</div>}
+      <div className="panels">
+        <section className="panel panel-send" aria-label="Send a file">
+          <h2>Send</h2>
+          <div className="drop" tabIndex="0" role="button" aria-label="Drop files or press Enter to choose"
+            onClick={() => document.getElementById('file-input').click()}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') document.getElementById('file-input').click(); }}
+            onDragOver={e => e.preventDefault()}
+            onDrop={e => { e.preventDefault(); shareFiles([...e.dataTransfer.files]); }}>
+            <strong>Drop files here</strong>
+            <span>or</span>
+            <span className="btn btn-primary">Choose files</span>
+            <small>Up to 2 GB per file</small>
+          </div>
+          <input id="file-input" type="file" multiple hidden onChange={e => { shareFiles([...e.target.files]); e.target.value = ''; }} />
+          {busy && !shares.length && <p className="muted" aria-live="polite">Preparing your file…</p>}
+          {shares.map(s => <div key={s.roomId} className="share-ready">
+            <h3>Ready to send</h3>
+            <p className="file-line"><strong>{s.name}</strong> <span>{formatBytes(s.size)}{s.type ? ' · ' + s.type : ''}</span></p>
+            <button className="btn btn-ghost" onClick={() => document.getElementById('file-input').click()}>Add another file</button>
+            <p className="room-code" aria-label={'Room code ' + s.roomId}>{groupCode(s.roomId)}</p>
+            <div className="row">
+              <button className="btn btn-primary" onClick={() => copy(s.link, 'link-' + s.roomId)}>{copied === 'link-' + s.roomId ? 'Link copied ✓' : 'Copy link'}</button>
+              <button className="btn btn-ghost" onClick={() => copy(s.roomId, 'code-' + s.roomId)}>{copied === 'code-' + s.roomId ? 'Code copied ✓' : 'Copy code'}</button>
+            </div>
+            {s.qr && <figure className="qr"><img src={s.qr} alt={'QR code for room ' + s.roomId} width="160" height="160" /><figcaption>Scan with a phone camera</figcaption></figure>}
+            <h4>People downloading</h4>
+            {(sharePeers[s.roomId] || []).length === 0
+              ? <p className="muted">Waiting for someone to join…</p>
+              : <ul className="people">{sharePeers[s.roomId].map((id, i) => <li key={id}><span>Device {i + 1}</span><span className="muted">connected · downloading</span></li>)}</ul>}
+            {sentBytes[s.roomId] > 0 && <p className="muted">{formatBytes(sentBytes[s.roomId])} sent so far</p>}
+            <details className="details"><summary>Connection details</summary>
+              <p>Room {s.roomId} · your peer id <code>{peerId}</code> · {mode === 'relay' ? 'Relay via tracker (fallback)' : 'Direct peer-to-peer (WebRTC)'} · status: {status}</p>
+            </details>
+          </div>)}
+        </section>
+        <section className="panel panel-receive" aria-label="Receive a file">
+          <h2>Receive</h2>
+          {dlInfo && <p className="muted">Room {dlInfo.roomId}</p>}
+          <label className="field">Room code
+            <input placeholder="ROOM CODE" value={roomInput} onChange={e => setRoomInput(e.target.value.toUpperCase())}
+              onKeyDown={e => { if (e.key === 'Enter') join(); }} autoComplete="off" />
+          </label>
+          <button className="btn btn-primary btn-block" onClick={join} disabled={busy}>{busy ? 'Connecting…' : 'Download'}</button>
+          <p className="muted">Opening a share link or scanning the QR code fills the code automatically.</p>
+          {downloading && <div className="transfer" aria-live="polite">
+            <h3>Downloading {dlInfo.name}</h3>
+            <p className="muted">{formatBytes(dlInfo.size)}</p>
+            <div className="bar" role="progressbar" aria-valuenow={progress} aria-valuemin="0" aria-valuemax="100" aria-label="Download progress"><i style={{ width: progress + '%' }} /></div>
+            <p><strong>{progress}%</strong>{speed > 0 && progress < 100 ? ' · ' + formatBytes(speed) + '/s' + (eta !== null ? ' · ' + etaText(eta) : '') : ''}</p>
+            <p className="muted">{paused ? 'Paused' : mode === 'relay' ? 'Relay via tracker (direct link blocked)' : 'Direct link, connected to ' + Math.max(peerCount, 1) + (peerCount === 1 ? ' device' : ' devices')}</p>
+            <div className="row">
+              <button className="btn btn-ghost" onClick={pauseResume}>{paused ? 'Resume' : 'Pause'}</button>
+              <button className="btn btn-ghost" onClick={cancel}>Cancel download</button>
+            </div>
+          </div>}
+          {!downloading && !download && (busy || progress > 0) && <div className="row">
+            <button className="btn btn-ghost" onClick={pauseResume}>{paused ? 'Resume' : 'Pause'}</button>
+            <button className="btn btn-ghost" onClick={cancel}>Cancel</button>
+          </div>}
+          {download && <div className="transfer done">
+            <h3>✓ File received and verified</h3>
+            <p className="file-line"><strong>{download.name}</strong> <span>{formatBytes(download.size)}</span></p>
+            <div className="row">
+              <a className="btn btn-primary" href={download.url} download={download.name}>Save file</a>
+              {download.openable && <a className="btn btn-ghost" href={download.url} target="_blank" rel="noopener noreferrer">Open</a>}
+            </div>
+            <p className="muted">If auto-download was blocked, tap Save file.{download.openable ? ' On iPhone, Open then Share → Save to Files.' : ' This file type is save-only for your safety.'}</p>
+            {download.roomId && <><p className="muted">You keep helping others download it while this tab is open{uploaded > 0 ? ' · ' + formatBytes(uploaded) + ' uploaded' : ''}.</p>
+            <button className="btn btn-ghost" onClick={stopSharing}>Stop sharing</button></>}
+          </div>}
+        </section>
       </div>
-      <input id="file-input" type="file" multiple hidden onChange={e => shareFiles([...e.target.files])} />
-      {shares.map(s => <div key={s.roomId} className="share">
-        <p><strong>{s.name}</strong> ({formatBytes(s.size)}{s.type ? ', ' + s.type : ''})<br />
-        Room code: <code>{s.roomId}</code>{' '}
-        <button onClick={() => navigator.clipboard?.writeText(s.roomId)}>Copy code</button>{' '}
-        <button onClick={() => navigator.clipboard?.writeText(s.link)}>Copy link</button></p>
-        {s.qr && <img src={s.qr} alt={'QR code for room ' + s.roomId} width="160" height="160" />}
-      </div>)}
-    </section>
-    <section className="card" aria-label="Receive a file">
-      <h2>Receive</h2>
-      <label>Room code <input placeholder="ROOM CODE" value={roomInput} onChange={e => setRoomInput(e.target.value.toUpperCase())}
-        onKeyDown={e => { if (e.key === 'Enter') join(); }} autoComplete="off" /></label>{' '}
-      <button onClick={join} disabled={busy}>Join &amp; download</button>{' '}
-      <button onClick={pauseResume}>{paused ? 'Resume' : 'Pause'}</button>{' '}
-      <button onClick={cancel}>Cancel</button>
-      <progress value={progress} max="100" aria-label="Download progress" />
-      <p>{progress}%{speed > 0 && progress < 100 ? ' · ' + formatBytes(speed) + '/s' + (eta !== null ? ' · ETA ' + eta + 's' : '') : ''}</p>
-      {download && <div className="dl">
-        <a className="save" href={download.url} download={download.name}>⬇ Save file</a>
-        {download.openable && <a className="open" href={download.url} target="_blank" rel="noopener noreferrer">Open {download.name}</a>}
-        <p>If auto-download was blocked, tap Save file.{download.openable ? ' On iPhone, Open then Share → Save to Files.' : ' This file type is save-only for your safety.'}</p>
-        {download.roomId && <p>⬆ Helping others in this room download it while this tab is open{uploaded > 0 ? ' · ' + formatBytes(uploaded) + ' uploaded' : ''}. <button onClick={stopSharing}>Stop sharing</button></p>}
-      </div>}
-    </section>
-    {history.length > 0 && <section className="card" aria-label="Transfer history">
-      <h2>History</h2>
-      <ul>{history.map((h, i) => <li key={i}>{h.kind === 'share' ? '📤' : '📥'} {h.name} ({formatBytes(h.size)}){h.roomId ? ' · ' + h.roomId : ''} · {new Date(h.at).toLocaleString()}</li>)}</ul>
-      <button onClick={() => { setHistory([]); try { localStorage.removeItem('peerfile:history'); } catch {} }}>Clear history</button>
-    </section>}
-    <div className="card log" aria-live="polite">{log.join('\n')}</div>
-  </main>;
+
+      <section id="how" className="section">
+        <h2>How it works</h2>
+        <ConceptSection />
+        <ol className="steps">
+          <li><strong>Choose a file</strong><span>You get a room code, link and QR code.</span></li>
+          <li><strong>Share the code</strong><span>The other person opens the link or enters the code — no account needed.</span></li>
+          <li><strong>It travels in chunks</strong><span>Pieces move directly between browsers and every piece is checked on arrival.</span></li>
+        </ol>
+      </section>
+
+      <section id="security" className="section">
+        <h2>What happens to your file</h2>
+        <div className="facts">
+          <div><h3>Never stored on a server</h3><p>Bytes flow browser to browser. If a direct link is blocked, chunks pass through the tracker in memory only — never saved.</p></div>
+          <div><h3>Every chunk verified</h3><p>Each 256 KB chunk, and the whole file, is checked with SHA-256. Corrupt pieces are re-requested automatically.</p></div>
+          <div><h3>Downloads can resume</h3><p>Refresh or rejoin with the same code and finished chunks are kept — only the missing parts download again.</p></div>
+          <div><h3>Receivers help each other</h3><p>People downloading trade chunks swarm-style, so a room gets faster as more devices join.</p></div>
+        </div>
+      </section>
+
+      <section id="questions" className="section">
+        <h2>Questions</h2>
+        <details className="faq" open><summary>What if I close the tab?</summary>
+          <p>The transfer stops — the file lives in the sender's tab, not on a server. Reopen the share and send a fresh code; receivers resume from the chunks they already have.</p></details>
+        <details className="faq"><summary>Why is the first connection slow?</summary>
+          <p>The small tracker that introduces devices sleeps when idle (free hosting), so waking it can take about a minute. After that, connecting is quick.</p></details>
+        <details className="faq"><summary>Does it work on phones?</summary>
+          <p>Yes — scan the QR code with the phone camera. Keep the tab open during the transfer; on iPhone use Open → Share → Save to Files if Save is blocked.</p></details>
+      </section>
+
+      {history.length > 0 && <section className="section" aria-label="Transfer history">
+        <h2>History</h2>
+        <ul className="history">{history.map((h, i) => <li key={i}>{h.kind === 'share' ? '📤' : '📥'} {h.name} ({formatBytes(h.size)}){h.roomId ? ' · ' + h.roomId : ''} · {new Date(h.at).toLocaleString()}</li>)}</ul>
+        <button className="btn btn-ghost" onClick={() => { setHistory([]); try { localStorage.removeItem('peerfile:history'); } catch {} }}>Clear history</button>
+      </section>}
+
+      <details className="details log-details"><summary>Connection details &amp; activity log</summary>
+        <p>Your peer id <code>{peerId}</code> · status: <strong aria-live="polite">{status}</strong> · {mode === 'relay' ? 'Relay via tracker (fallback)' : 'Peer-to-peer WebRTC'}</p>
+        <div className="log" aria-live="polite">{log.join('\n')}</div>
+      </details>
+    </main>
+    <footer className="site-footer">
+      <span>PeerFile, built by Abhishek Dubey</span>
+      <a href="https://github.com/Abhishek102501/peerfile" target="_blank" rel="noopener noreferrer">Source code on GitHub</a>
+    </footer>
+  </div>;
 }
