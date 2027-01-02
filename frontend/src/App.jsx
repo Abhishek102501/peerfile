@@ -527,8 +527,46 @@ export default function App() {
       </details>
     </main>
     <footer className="site-footer">
-      <span>PeerFile, built by Abhishek Dubey</span>
-      <a href="https://github.com/Abhishek102501/peerfile" target="_blank" rel="noopener noreferrer">Source code on GitHub</a>
+      <div className="footer-grid">
+        <div className="footer-col footer-about">
+          <p className="footer-brand"><span className="logo-mark" aria-hidden="true"><i /><i /><i /><i /></span> PeerFile</p>
+          <p className="footer-name">Built by <strong>Abhishek Dubey</strong></p>
+          <p>MCA ’27 · KIET Group of Institutions, Ghaziabad</p>
+          <p>Java · Spring Boot · Applied AI</p>
+          <p><span className="footer-badge">Immediate joiner</span></p>
+        </div>
+        <nav className="footer-col" aria-label="Connect">
+          <h3>Connect</h3>
+          <ul>
+            <li><a href="https://github.com/Abhishek102501" target="_blank" rel="noopener noreferrer">GitHub — Abhishek102501</a></li>
+            <li><a href="https://www.linkedin.com/in/abhishek-dubey-jd/" target="_blank" rel="noopener noreferrer">LinkedIn — abhishek-dubey-jd</a></li>
+            <li><a href="https://chiku-portfolio-silk.vercel.app" target="_blank" rel="noopener noreferrer">Portfolio — CHIKU</a></li>
+            <li><a href="https://www.instagram.com/abhishek.dubey09" target="_blank" rel="noopener noreferrer">Instagram — @abhishek.dubey09</a></li>
+          </ul>
+        </nav>
+        <nav className="footer-col" aria-label="PeerFile">
+          <h3>PeerFile</h3>
+          <ul>
+            <li><a href="https://peerfile.vercel.app" target="_blank" rel="noopener noreferrer">Live app — peerfile.vercel.app</a></li>
+            <li><a href="https://github.com/Abhishek102501/peerfile" target="_blank" rel="noopener noreferrer">Source code on GitHub</a></li>
+            <li><a href="#how">How it works</a></li>
+            <li><a href="#security">Security</a></li>
+            <li><a href="#questions">Questions</a></li>
+          </ul>
+        </nav>
+        <div className="footer-col">
+          <h3>Contact</h3>
+          <ul>
+            <li><a href="mailto:abhi.shek.897984@gmail.com">abhi.shek.897984@gmail.com</a></li>
+            <li>Ghaziabad, India</li>
+            <li>Open to paid internships, PPO &amp; full-time SDE roles</li>
+          </ul>
+        </div>
+      </div>
+      <div className="footer-bottom">
+        <span>© 2027 Abhishek Dubey · PeerFile</span>
+        <span>P2P chunked file distribution — Spring Boot tracker + WebRTC</span>
+      </div>
     </footer>
   </div>;
 }
