@@ -1,0 +1,6 @@
+<!doctype html><html><head><meta charset="UTF-8"/><title>PeerFile concept export</title><style>body{margin:0;background:#000}</style></head><body><canvas id="c" width="1920" height="1080"></canvas>
+<script type="module">
+import { drawScene } from '/src/concept/scene.js'; import { loadFonts } from '/src/concept/fonts.js';
+await loadFonts(); const c = document.getElementById('c'), x = c.getContext('2d', { alpha: false });
+window.frame = (t, type = 'image/jpeg', q = .95, o) => { drawScene(x, t, o); return c.toDataURL(type, q).split(',')[1]; }; window.ready = true;
+</script></body></html>

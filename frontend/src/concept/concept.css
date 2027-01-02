@@ -1,0 +1,23 @@
+/* Everything is scoped under .pf-concept; nothing here touches the app. */
+.pf-concept{max-width:1120px;margin:0 auto;padding:56px 20px 80px;text-align:center;opacity:0;transform:translateY(28px);transition:opacity .8s ease,transform .9s cubic-bezier(.16,1,.3,1)}
+.pf-concept.is-shown{opacity:1;transform:none}
+.pf-concept h2{margin:0;font-size:clamp(28px,5vw,46px);line-height:1.1;letter-spacing:-.025em;font-weight:700;text-wrap:balance}
+.pf-concept-sub{margin:14px 0 32px;color:#aab4d8;font-size:clamp(15px,2vw,18px)}
+.pf-concept-frame{position:relative;overflow:hidden;border-radius:22px;padding:1.5px;background:#2a3464;box-shadow:0 30px 80px -30px rgba(76,60,190,.55)}
+/* travelling border light: one rotating layer, transform only */
+.pf-concept-frame::before{content:"";position:absolute;left:50%;top:50%;width:150%;aspect-ratio:1;margin:-75% 0 0 -75%;background:conic-gradient(transparent 0 8%,#8b5cf6 16%,transparent 26% 56%,#22d3ee 66%,transparent 76%);animation:pf-orbit 9s linear infinite paused;will-change:transform}
+.pf-concept.is-playing .pf-concept-frame::before{animation-play-state:running}
+@keyframes pf-orbit{to{transform:rotate(1turn)}}
+.pf-concept-stage{position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:20.5px 20.5px 0 0;background:#05070f}
+.pf-concept-stage img,.pf-concept-film,.pf-concept-film canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.pf-concept-film{opacity:0;transition:opacity .5s}
+.pf-concept-film.is-ready{opacity:1}
+.pf-concept-bar{position:relative;display:flex;align-items:center;gap:6px;padding:8px 18px 8px 10px;border-radius:0 0 20.5px 20.5px;background:linear-gradient(180deg,#171d3a,#10152c);border-top:1px solid rgba(255,255,255,.07)}
+.pf-concept-bar button{display:grid;place-items:center;width:44px;height:44px;margin:0;padding:0;border-radius:12px;background:transparent;color:#dbe3ff;transition:background .2s}
+.pf-concept-bar button:hover{background:rgba(255,255,255,.1)}
+.pf-concept-bar button:disabled{cursor:default}
+.pf-concept-track{flex:1;height:3px;margin-left:8px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden}
+.pf-concept-track i{display:block;height:100%;transform:scaleX(0);transform-origin:left;background:linear-gradient(90deg,#8b5cf6,#22d3ee)}
+.pf-concept-note{max-width:62ch;margin:22px auto 0;color:#97a2c9;font-size:14px;line-height:1.55;text-wrap:pretty}
+@media(max-width:560px){.pf-concept{padding:36px 12px 56px}.pf-concept-frame{border-radius:16px}.pf-concept-stage{border-radius:14.5px 14.5px 0 0}.pf-concept-bar{border-radius:0 0 14.5px 14.5px}}
+@media(prefers-reduced-motion:reduce){.pf-concept{transition:none;transform:none}.pf-concept-frame::before{animation:none}.pf-concept-film{transition:none}}

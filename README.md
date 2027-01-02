@@ -258,3 +258,13 @@ cd backend  && mvn test    # rooms, expiry, validation, signaling (needs Java 21
 Built by **[Abhishek Dubey](https://github.com/Abhishek102501)** · [Live demo](https://peerfile.vercel.app/) · [Portfolio](https://chiku-portfolio-silk.vercel.app/) · [Security audit](AUDIT.md)
 
 </div>
+
+## Concept animation
+
+An 8-second film of how a transfer works, shown on the site under "File Sharing, Reimagined." It is one
+deterministic canvas scene (`frontend/src/concept/scene.js`), so the live player and the exported video match frame for frame.
+
+- Video files: [`MP4`](docs/media/peerfile-concept.mp4) · [`WebM`](docs/media/peerfile-concept.webm) · [`poster`](docs/media/peerfile-concept-poster.jpg)
+- Preview: `cd frontend && npm run dev`, then scroll to the bottom of the page
+- Re-export after editing the scene (needs ffmpeg):
+  `npm i --no-save playwright && npx playwright install chromium && npm run export:concept`
